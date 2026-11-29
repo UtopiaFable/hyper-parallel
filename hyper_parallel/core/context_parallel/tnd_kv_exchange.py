@@ -61,6 +61,7 @@ class TNDKVRoute:
     recv_rows: tuple
     global_remote_rows: int
     document_ends: tuple = ()
+    split_exchange: bool = False
 
     @property
     def bank_rows(self) -> int:
@@ -149,6 +150,13 @@ def _plan_tnd_kv_exchange(ends: tuple, pairs: tuple) -> tuple:
     routes = tuple(tuple(_route(pair, union, width) for union in unions) for pair in pairs)
     global_rows = sum(sum(length for _, _, length in routes[src][dst])
                       for src in range(size) for dst in range(size) if src != dst)
+    # All participants decide from the same cached matrix, including idle ranks.
+    # 128 is an experimental peer budget per round, not a hardware limit.
+    split_exchange = size == 256 and any(
+        sum(bool(routes[i][j]) for j in range(size) if j != i) > 128
+        or sum(bool(routes[j][i]) for j in range(size) if j != i) > 128
+        for i in range(size)
+    )
     result = []
     for rank in range(size):
         incoming = tuple(routes[src][rank] for src in range(size))
@@ -156,7 +164,7 @@ def _plan_tnd_kv_exchange(ends: tuple, pairs: tuple) -> tuple:
         sends = tuple(sum(n for _, _, n in row) if dst != rank else 0 for dst, row in enumerate(outgoing))
         receives = tuple(sum(n for _, _, n in row) if src != rank else 0 for src, row in enumerate(incoming))
         result.append(TNDKVRoute(rank, full_len, 2 * width, pairs, blocks[rank], unions[rank],
-                                 outgoing, incoming, sends, receives, global_rows, ends))
+                                 outgoing, incoming, sends, receives, global_rows, ends, split_exchange))
     return tuple(result)
 
 
@@ -193,7 +201,7 @@ def _trace_exchange(plan: TNDKVRoute, direction: str, group: Any, ref: Any,
         "global_rank": os.environ.get("RANK_ID", os.environ.get("RANK")),
         "rank": plan.rank, "world": len(plan.pairs), "direction": direction,
         "columns": columns, "dtype": str(ref.dtype), "full_rows": plan.full_len,
-        "transport": "native_sync",
+        "transport": "native_sync", "rounds": 2 if plan.split_exchange else 1,
         "ends_digest": _trace_digest(plan.document_ends), "pairs_digest": _trace_digest(plan.pairs),
         "owned_chunks": plan.pairs[plan.rank], "bank_intervals": plan.intervals,
         "send_counts": [count * columns for count in sends],
@@ -202,6 +210,25 @@ def _trace_exchange(plan: TNDKVRoute, direction: str, group: Any, ref: Any,
     }
     _LOGGER.warning("TND_KV_TRACE %s", json.dumps(record, separators=(",", ":")))
     return {name: record[name] for name in ("group", "sequence", "rank", "direction")}
+
+
+def _half_exchange(flat, sends, receives, rank, group):
+    """Issue same-half then opposite-half transfers and restore source-rank order."""
+    half = len(sends) // 2
+    zeros = [0] * half
+    low_length = sum(sends[:half])
+    buffers = [None, None]
+    for side in (rank // half, 1 - rank // half):
+        start = side * half
+        stop = start + half
+        tx = sends[start:stop]
+        rx = receives[start:stop]
+        segment = flat.narrow(0, low_length if side else 0, sum(tx))
+        output = platform.differentiable_all_to_all_single(
+            segment, zeros + tx if side else tx + zeros,
+            zeros + rx if side else rx + zeros, group)
+        buffers[side] = output.reshape(-1).narrow(0, 0, sum(rx))
+    return platform.cat(buffers, dim=0)
 
 
 def _exchange(parts: list, ref: Any, sends: tuple, receives: tuple, group: Any,
@@ -218,8 +245,13 @@ def _exchange(parts: list, ref: Any, sends: tuple, receives: tuple, group: Any,
         columns *= dim
     trace = (_trace_exchange(plan, direction, group, ref, columns, packed.shape[0], sends, receives)
              if _TRACE_ENABLED else None)
-    received = platform.differentiable_all_to_all_single(
-        packed.reshape(-1), [n * columns for n in sends], [n * columns for n in receives], group)
+    flat = packed.reshape(-1)
+    tx = [n * columns for n in sends]
+    rx = [n * columns for n in receives]
+    if plan.split_exchange:
+        received = _half_exchange(flat, tx, rx, plan.rank, group)
+    else:
+        received = platform.differentiable_all_to_all_single(flat, tx, rx, group)
     # The native synchronous operator owns the stream wait, with no lazy wrapper.
     # Some backends expose a one-element allocation for an empty receive.
     # Resolve the collective first, then discard that storage-only sentinel.

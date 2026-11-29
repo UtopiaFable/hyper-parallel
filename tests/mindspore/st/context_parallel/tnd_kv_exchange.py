@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Four-rank HCCL tests for causal-document KV transport and its adjoint."""
+from dataclasses import replace
 import os
 from typing import Any
 from unittest.mock import patch
@@ -38,6 +39,15 @@ def _assert_directions(counter: Any, directions: tuple) -> None:
     counter.reset_mock()
 
 
+def _directions(sends, receives, rank, split):
+    """Expected backend entries for this transport on the four-rank test group."""
+    if not split:
+        return ((sends, receives),)
+    return tuple(tuple(tuple(v if (peer // 2 == rank // 2) == same else 0
+                             for peer, v in enumerate(counts)) for counts in (sends, receives))
+                 for same in (True, False))
+
+
 def test_tnd_kv_partial_exchange() -> None:
     """Unequal messages, idle ranks and duplicate consumers preserve owner gradients."""
     ms.set_context(mode=ms.PYNATIVE_MODE, device_target="Ascend",
@@ -50,45 +60,48 @@ def test_tnd_kv_partial_exchange() -> None:
     pairs = ((2, 7), (1, 5), (0, 3), (4, 6))
     owned = np.concatenate([np.arange(chunk * 4, (chunk + 1) * 4) for chunk in pairs[rank]])
     natural = np.arange(96, dtype=np.float32).reshape(32, 3)
-    for dtype in (ms.float32, ms.bfloat16):
-        local = ms.Tensor(natural[owned], dtype)
-        for ends in (tuple(range(4, 33, 4)), (2, 6, 17, 32, 32), (12, 16, 20, 24, 28, 32)):
-            plans = plan_tnd_kv_exchange(ends, pairs)
-            plan = plans[rank]
-            with patch("hyper_parallel.platform.mindspore.platform.inner_comm_all_to_all_v_op",
-                       wraps=inner_comm_all_to_all_v_op) as counter:
-                bank = exchange_tnd_kv(local, plan, GlobalComm.WORLD_COMM_GROUP)
-                active = int(plan.global_remote_rows > 0)
-                sends = tuple(3*count for count in plan.send_rows)
-                receives = tuple(3*count for count in plan.recv_rows)
-                if ends == (12, 16, 20, 24, 28, 32):
-                    assert plan.global_remote_rows > 0
-                    assert sum(plans[3].send_rows) == sum(plans[3].recv_rows) == 0
-                wanted = np.concatenate([np.arange(start, stop) for start, stop in plan.intervals])
-                np.testing.assert_array_equal(bank.float().asnumpy(), natural[wanted])
-                _assert_directions(counter, ((sends, receives),) if active else ())
+    for split in (False, True):
+        for dtype in (ms.float32, ms.bfloat16):
+            local = ms.Tensor(natural[owned], dtype)
+            for ends in (tuple(range(4, 33, 4)), (2, 6, 17, 32, 32), (12, 16, 20, 24, 28, 32)):
+                plans = plan_tnd_kv_exchange(ends, pairs)
+                plan = replace(plans[rank], split_exchange=split)
+                with patch("hyper_parallel.platform.mindspore.platform.inner_comm_all_to_all_v_op",
+                           wraps=inner_comm_all_to_all_v_op) as counter:
+                    bank = exchange_tnd_kv(local, plan, GlobalComm.WORLD_COMM_GROUP)
+                    active = int(plan.global_remote_rows > 0)
+                    sends = tuple(3*count for count in plan.send_rows)
+                    receives = tuple(3*count for count in plan.recv_rows)
+                    if ends == (12, 16, 20, 24, 28, 32):
+                        assert plan.global_remote_rows > 0
+                        assert sum(plans[3].send_rows) == sum(plans[3].recv_rows) == 0
+                    wanted = np.concatenate([np.arange(start, stop) for start, stop in plan.intervals])
+                    np.testing.assert_array_equal(bank.float().asnumpy(), natural[wanted])
+                    forward = _directions(sends, receives, rank, split) if active else ()
+                    reverse = _directions(receives, sends, rank, split) if active else ()
+                    _assert_directions(counter, forward)
 
-                def objective(value: ms.Tensor) -> ms.Tensor:
-                    """Accumulate two consumers through the same communicated bank."""
-                    selected = exchange_tnd_kv(value, plan, GlobalComm.WORLD_COMM_GROUP)
-                    return (selected * (rank + 1)).sum() + (selected * 2).sum()
+                    def objective(value: ms.Tensor) -> ms.Tensor:
+                        """Accumulate two consumers through the same communicated bank."""
+                        selected = exchange_tnd_kv(value, plan, GlobalComm.WORLD_COMM_GROUP)
+                        return (selected * (rank + 1)).sum() + (selected * 2).sum()
 
-                gradient = ms.grad(objective)(local).float().asnumpy()
-                _assert_directions(counter, ((sends, receives), (receives, sends)) if active else ())
-                expected = np.zeros_like(natural)
-                for peer, route in enumerate(plans):
-                    for start, stop in route.intervals:
-                        expected[start:stop] += peer + 3
-                np.testing.assert_array_equal(gradient, expected[owned])
-                explicit = tuple(ms.Tensor(np.full((block.key_interval[1] - block.key_interval[0], 3),
-                                                   rank + 1, np.float32), dtype) for block in plan.blocks)
-                actual = reduce_tnd_kv_gradients(explicit, plan, GlobalComm.WORLD_COMM_GROUP)
-                expected[:] = 0
-                for peer, route in enumerate(plans):
-                    for block in route.blocks:
-                        expected[slice(*block.key_interval)] += peer + 1
-                np.testing.assert_array_equal(actual.float().asnumpy(), expected[owned])
-                _assert_directions(counter, ((receives, sends),) if active else ())
-                print(f"KV_COLLECTIVES rank={rank} dtype={dtype} global_remote={plan.global_remote_rows} "
-                      f"idle={sum(plan.send_rows) == sum(plan.recv_rows) == 0} "
-                      f"forward={active} ms_grad_total={2*active} explicit_reverse={active}", flush=True)
+                    gradient = ms.grad(objective)(local).float().asnumpy()
+                    _assert_directions(counter, forward + reverse)
+                    expected = np.zeros_like(natural)
+                    for peer, route in enumerate(plans):
+                        for start, stop in route.intervals:
+                            expected[start:stop] += peer + 3
+                    np.testing.assert_array_equal(gradient, expected[owned])
+                    explicit = tuple(ms.Tensor(np.full((block.key_interval[1] - block.key_interval[0], 3),
+                                                       rank + 1, np.float32), dtype) for block in plan.blocks)
+                    actual = reduce_tnd_kv_gradients(explicit, plan, GlobalComm.WORLD_COMM_GROUP)
+                    expected[:] = 0
+                    for peer, route in enumerate(plans):
+                        for block in route.blocks:
+                            expected[slice(*block.key_interval)] += peer + 1
+                    np.testing.assert_array_equal(actual.float().asnumpy(), expected[owned])
+                    _assert_directions(counter, reverse)
+                    print(f"KV_COLLECTIVES rank={rank} dtype={dtype} global_remote={plan.global_remote_rows} "
+                          f"idle={sum(plan.send_rows) == sum(plan.recv_rows) == 0} "
+                          f"forward={len(forward)} ms_grad_total={len(forward + reverse)} explicit_reverse={len(reverse)}", flush=True)
