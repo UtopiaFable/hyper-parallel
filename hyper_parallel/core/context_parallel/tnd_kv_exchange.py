@@ -23,6 +23,7 @@ from functools import lru_cache
 from hashlib import sha256
 import json
 import logging
+from math import prod
 from numbers import Integral
 import os
 from threading import Lock, get_native_id
@@ -30,6 +31,7 @@ from time import time_ns
 from typing import Any, Sequence
 
 from hyper_parallel.platform import get_platform
+from hyper_parallel.core.shard.ops.dsa_cp_fold import compact_pair_grad, select_compact_interval
 from hyper_parallel.core.shard.ops.tnd_kv_plan import plan_tnd_kv
 
 platform = get_platform()
@@ -61,7 +63,7 @@ class TNDKVRoute:
     recv_rows: tuple
     global_remote_rows: int
     document_ends: tuple = ()
-    split_exchange: bool = False
+    use_allgather: bool = False
 
     @property
     def bank_rows(self) -> int:
@@ -151,8 +153,8 @@ def _plan_tnd_kv_exchange(ends: tuple, pairs: tuple) -> tuple:
     global_rows = sum(sum(length for _, _, length in routes[src][dst])
                       for src in range(size) for dst in range(size) if src != dst)
     # All participants decide from the same cached matrix, including idle ranks.
-    # 128 is an experimental peer budget per round, not a hardware limit.
-    split_exchange = size == 256 and any(
+    # Use full collectives for precisely the layouts previously exchanged in two rounds.
+    use_allgather = size == 256 and any(
         sum(bool(routes[i][j]) for j in range(size) if j != i) > 128
         or sum(bool(routes[j][i]) for j in range(size) if j != i) > 128
         for i in range(size)
@@ -164,7 +166,7 @@ def _plan_tnd_kv_exchange(ends: tuple, pairs: tuple) -> tuple:
         sends = tuple(sum(n for _, _, n in row) if dst != rank else 0 for dst, row in enumerate(outgoing))
         receives = tuple(sum(n for _, _, n in row) if src != rank else 0 for src, row in enumerate(incoming))
         result.append(TNDKVRoute(rank, full_len, 2 * width, pairs, blocks[rank], unions[rank],
-                                 outgoing, incoming, sends, receives, global_rows, ends, split_exchange))
+                                 outgoing, incoming, sends, receives, global_rows, ends, use_allgather))
     return tuple(result)
 
 
@@ -193,7 +195,8 @@ def _trace_exchange(plan: TNDKVRoute, direction: str, group: Any, ref: Any,
         _TRACE_COUNTERS[key] = sequence
     if sequence < _TRACE_START or (_TRACE_END and sequence > _TRACE_END):
         return None
-    if len(sends) != len(plan.pairs) or len(receives) != len(plan.pairs) or sum(sends) != packed_rows:
+    if not plan.use_allgather and (len(sends) != len(plan.pairs) or len(receives) != len(plan.pairs)
+                                   or sum(sends) != packed_rows):
         raise ValueError("Traced interval KV buffer and per-peer row counts disagree.")
     record = {
         "event": "enter", "host_time_ns": time_ns(), "thread": get_native_id(),
@@ -201,34 +204,75 @@ def _trace_exchange(plan: TNDKVRoute, direction: str, group: Any, ref: Any,
         "global_rank": os.environ.get("RANK_ID", os.environ.get("RANK")),
         "rank": plan.rank, "world": len(plan.pairs), "direction": direction,
         "columns": columns, "dtype": str(ref.dtype), "full_rows": plan.full_len,
-        "transport": "native_sync", "rounds": 2 if plan.split_exchange else 1,
+        "transport": "native_sync", "rounds": 1,
         "ends_digest": _trace_digest(plan.document_ends), "pairs_digest": _trace_digest(plan.pairs),
         "owned_chunks": plan.pairs[plan.rank], "bank_intervals": plan.intervals,
         "send_counts": [count * columns for count in sends],
         "recv_counts": [count * columns for count in receives],
         "input_elements": packed_rows * columns, "output_elements": sum(receives) * columns,
     }
+    if plan.use_allgather:
+        record["transport"] = "allgather" if direction == "forward" else "reduce_scatter"
+        record["output_elements"] = columns * (plan.full_len if direction == "forward" else plan.local_rows)
+        del record["send_counts"], record["recv_counts"]
     _LOGGER.warning("TND_KV_TRACE %s", json.dumps(record, separators=(",", ":")))
     return {name: record[name] for name in ("group", "sequence", "rank", "direction")}
 
 
-def _half_exchange(flat, sends, receives, rank, group):
-    """Issue same-half then opposite-half transfers and restore source-rank order."""
-    half = len(sends) // 2
-    zeros = [0] * half
-    low_length = sum(sends[:half])
-    buffers = [None, None]
-    for side in (rank // half, 1 - rank // half):
-        start = side * half
-        stop = start + half
-        tx = sends[start:stop]
-        rx = receives[start:stop]
-        segment = flat.narrow(0, low_length if side else 0, sum(tx))
-        output = platform.differentiable_all_to_all_single(
-            segment, zeros + tx if side else tx + zeros,
-            zeros + rx if side else rx + zeros, group)
-        buffers[side] = output.reshape(-1).narrow(0, 0, sum(rx))
-    return platform.cat(buffers, dim=0)
+def _trace_return(trace):
+    """Mark the host return of the selected transport."""
+    if trace is not None:
+        _LOGGER.warning("TND_KV_TRACE %s", json.dumps(
+            {**trace, "event": "host_return", "host_time_ns": time_ns(), "thread": get_native_id()}))
+
+
+@lru_cache(maxsize=16)
+def _natural_chunk_slots(pairs: tuple) -> tuple:
+    """Map natural chunk IDs to the slots produced by rank-major AllGather."""
+    slots = [0] * (2 * len(pairs))
+    for rank, pair in enumerate(pairs):
+        for half, chunk in enumerate(pair):
+            slots[chunk] = 2 * rank + half
+    return tuple(slots)
+
+
+def _gather_bank(local, plan, group):
+    """Gather folded shards, then materialize only this consumer's interval union."""
+    trace = (_trace_exchange(plan, "forward", group, local, prod(local.shape[1:]), plan.local_rows, (), ())
+             if _TRACE_ENABLED else None)
+    full, work = platform.all_gather_single(
+        local.contiguous(), (plan.full_len,) + tuple(local.shape[1:]), group, async_op=False)
+    if work is not None:
+        work.wait()
+    _trace_return(trace)
+    order = _natural_chunk_slots(plan.pairs)
+    parts = [select_compact_interval(full, interval, order) for interval in plan.intervals]
+    return parts[0] if len(parts) == 1 else _cat(parts, local)
+
+
+def _scatter_bank_gradient(gradient, plan, group, fp32_accumulation):
+    """Invert the compact union and sum gradients onto each folded owner."""
+    # The bank already merged overlapping blocks. Its union has one or two
+    # disjoint intervals; compact_pair_grad also fills absent folded slots.
+    source = gradient.float() if fp32_accumulation else gradient
+    parts = []
+    offset = 0
+    for start, stop in plan.intervals:
+        parts.append(source.narrow(0, offset, stop - start))
+        offset += stop - start
+    if parts:
+        full = compact_pair_grad(parts[0], parts[1] if len(parts) == 2 else None,
+                                 plan.intervals, _natural_chunk_slots(plan.pairs), plan.full_len)
+    else:
+        full = _zeros(source, plan.full_len)
+    trace = (_trace_exchange(plan, "backward", group, full, prod(full.shape[1:]), plan.full_len, (), ())
+             if _TRACE_ENABLED else None)
+    result, work = platform.reduce_scatter_single(
+        full, (plan.local_rows,) + tuple(gradient.shape[1:]), group, async_op=False)
+    if work is not None:
+        work.wait()
+    _trace_return(trace)
+    return result.to(gradient.dtype)
 
 
 def _exchange(parts: list, ref: Any, sends: tuple, receives: tuple, group: Any,
@@ -248,17 +292,12 @@ def _exchange(parts: list, ref: Any, sends: tuple, receives: tuple, group: Any,
     flat = packed.reshape(-1)
     tx = [n * columns for n in sends]
     rx = [n * columns for n in receives]
-    if plan.split_exchange:
-        received = _half_exchange(flat, tx, rx, plan.rank, group)
-    else:
-        received = platform.differentiable_all_to_all_single(flat, tx, rx, group)
+    received = platform.differentiable_all_to_all_single(flat, tx, rx, group)
     # The native synchronous operator owns the stream wait, with no lazy wrapper.
     # Some backends expose a one-element allocation for an empty receive.
     # Resolve the collective first, then discard that storage-only sentinel.
     received = received.reshape(-1).narrow(0, 0, sum(receives) * columns)
-    if trace is not None:
-        _LOGGER.warning("TND_KV_TRACE %s", json.dumps(
-            {**trace, "event": "host_return", "host_time_ns": time_ns(), "thread": get_native_id()}))
+    _trace_return(trace)
     return received.reshape((sum(receives),) + tuple(ref.shape[1:])).contiguous()
 
 
@@ -281,6 +320,8 @@ def _sum_segments(segments: list, rows: int, ref: Any, fp32_accumulation: bool =
 
 def _receive_bank(local: Any, plan: TNDKVRoute, group: Any) -> Any:
     """Send requested source fragments and assemble a natural-order compact bank."""
+    if plan.use_allgather and plan.global_remote_rows:
+        return _gather_bank(local, plan, group)
     parts = [local.narrow(0, start, length) for peer, routes in enumerate(plan.routes_out)
              if peer != plan.rank for start, _, length in routes]
     remote = (_exchange(parts, local, plan.send_rows, plan.recv_rows, group, plan, "forward")
@@ -298,6 +339,8 @@ def _receive_bank(local: Any, plan: TNDKVRoute, group: Any) -> Any:
 
 def _return_gradients(bank_grad: Any, plan: TNDKVRoute, group: Any, fp32_accumulation: bool = False) -> Any:
     """Reverse the exact routes, then sum all consumers on each source owner."""
+    if plan.use_allgather and plan.global_remote_rows:
+        return _scatter_bank_gradient(bank_grad, plan, group, fp32_accumulation)
     parts = [bank_grad.narrow(0, target, length) for peer, routes in enumerate(plan.routes_in)
              if peer != plan.rank for _, target, length in routes]
     remote = (_exchange(parts, bank_grad, plan.recv_rows, plan.send_rows, group, plan, "backward")

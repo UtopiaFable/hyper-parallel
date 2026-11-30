@@ -108,11 +108,11 @@ def test_malformed_sequence_structure_is_a_value_error(ends: object, pairs: obje
 
 
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-def test_split_exchange_is_shared_by_all_256_ranks() -> None:
+def test_use_allgather_is_shared_by_all_256_ranks() -> None:
     """Even an owner with little traffic must follow the group-wide decision."""
     pairs = tuple((2 * rank, 2 * rank + 1) for rank in range(256))
     dense = plan_tnd_kv_exchange((512,), pairs)
     sparse = plan_tnd_kv_exchange(tuple(range(4, 513, 4)), pairs)
-    assert all(plan.split_exchange for plan in dense)
-    assert all(not plan.split_exchange for plan in sparse)
+    assert all(plan.use_allgather for plan in dense)
+    assert all(not plan.use_allgather for plan in sparse)
     assert sparse[0].global_remote_rows > 0

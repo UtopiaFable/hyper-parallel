@@ -63,6 +63,7 @@ platform = get_platform()
 __all__ = [
     'dsa_cp_fold_requester',
     'compact_pair_grad',
+    'select_compact_interval',
     'fold_pairing',
     'validate_fold_pairs',
     'check_fold_shapes',
@@ -270,7 +271,7 @@ def _current_compact_plan(full_len, rank, shards):
     return None if ends is None else _compact_plan(ends, full_len, rank, shards, _PAIRING.get())
 
 
-def _interval_select(x, interval, order):
+def select_compact_interval(x: Any, interval: tuple, order: Sequence[int]) -> Any:
     """Gather only intersecting natural chunks, then trim the partial first chunk."""
     start, stop = interval
     width = x.shape[0] // len(order)
@@ -322,7 +323,7 @@ class _CompactPrefixPair(platform.Function):
     def forward(ctx: Any, x: Any, intervals: tuple, order: tuple) -> tuple:  # pylint: disable=arguments-differ
         """Gather active KV intervals and save their immutable mapping."""
         ctx.compact_args = (intervals, order, x.shape[0])
-        return tuple(_interval_select(x, interval, order) for interval in intervals)
+        return tuple(select_compact_interval(x, interval, order) for interval in intervals)
 
     @staticmethod
     def backward(ctx: Any, grad0: Any, grad1: Any) -> Any:  # pylint: disable=arguments-differ

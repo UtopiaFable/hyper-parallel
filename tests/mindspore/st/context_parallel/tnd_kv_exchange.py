@@ -26,6 +26,7 @@ from mindspore.communication import init, get_rank, get_group_size
 from mindspore.communication.management import GlobalComm
 
 from hyper_parallel.core.context_parallel.dsa_interval_runtime import DSAIntervalRuntime
+from hyper_parallel.platform import get_platform
 from hyper_parallel.platform.mindspore.autograd_compat import enable_mindspore_backward_compat
 from hyper_parallel.platform.mindspore.platform import inner_comm_all_to_all_v_op
 from hyper_parallel.core.context_parallel.tnd_kv_exchange import (
@@ -42,15 +43,6 @@ def _assert_directions(counter: Any, directions: tuple) -> None:
     counter.reset_mock()
 
 
-def _directions(sends, receives, rank, split):
-    """Expected backend entries for this transport on the four-rank test group."""
-    if not split:
-        return ((sends, receives),)
-    return tuple(tuple(tuple(v if (peer // 2 == rank // 2) == same else 0
-                             for peer, v in enumerate(counts)) for counts in (sends, receives))
-                 for same in (True, False))
-
-
 def test_tnd_kv_partial_exchange() -> None:
     """Unequal messages, idle ranks and duplicate consumers preserve owner gradients."""
     ms.set_context(mode=ms.PYNATIVE_MODE, device_target="Ascend",
@@ -63,12 +55,12 @@ def test_tnd_kv_partial_exchange() -> None:
     pairs = ((2, 7), (1, 5), (0, 3), (4, 6))
     owned = np.concatenate([np.arange(chunk * 4, (chunk + 1) * 4) for chunk in pairs[rank]])
     natural = np.arange(96, dtype=np.float32).reshape(32, 3)
-    for split in (False, True):
+    for gather in (False, True):
         for dtype in (ms.float32, ms.bfloat16):
             local = ms.Tensor(natural[owned], dtype)
             for ends in (tuple(range(4, 33, 4)), (2, 6, 17, 32, 32), (12, 16, 20, 24, 28, 32)):
                 plans = plan_tnd_kv_exchange(ends, pairs)
-                plan = replace(plans[rank], split_exchange=split)
+                plan = replace(plans[rank], use_allgather=gather)
                 with patch("hyper_parallel.platform.mindspore.platform.inner_comm_all_to_all_v_op",
                            wraps=inner_comm_all_to_all_v_op) as counter:
                     bank = exchange_tnd_kv(local, plan, GlobalComm.WORLD_COMM_GROUP)
@@ -80,8 +72,8 @@ def test_tnd_kv_partial_exchange() -> None:
                         assert sum(plans[3].send_rows) == sum(plans[3].recv_rows) == 0
                     wanted = np.concatenate([np.arange(start, stop) for start, stop in plan.intervals])
                     np.testing.assert_array_equal(bank.float().asnumpy(), natural[wanted])
-                    forward = _directions(sends, receives, rank, split) if active else ()
-                    reverse = _directions(receives, sends, rank, split) if active else ()
+                    forward = ((sends, receives),) if active and not gather else ()
+                    reverse = ((receives, sends),) if active and not gather else ()
                     _assert_directions(counter, forward)
 
                     def objective(value: ms.Tensor) -> ms.Tensor:
@@ -107,7 +99,7 @@ def test_tnd_kv_partial_exchange() -> None:
                     _assert_directions(counter, reverse)
                     print(f"KV_COLLECTIVES rank={rank} dtype={dtype} global_remote={plan.global_remote_rows} "
                           f"idle={sum(plan.send_rows) == sum(plan.recv_rows) == 0} "
-                          f"forward={len(forward)} ms_grad_total={len(forward + reverse)} explicit_reverse={len(reverse)}", flush=True)
+                          f"gather={gather} a2av_forward={len(forward)} a2av_explicit_reverse={len(reverse)}", flush=True)
 
 
 def test_packed_key_interval_attention() -> None:
@@ -123,7 +115,7 @@ def test_packed_key_interval_attention() -> None:
     runtime = DSAIntervalRuntime(mesh, share_key_value=True)
     meta = SimpleNamespace(_hp_compact_ends=(1024,), _hp_fold_pairs=None)
     plan = replace(plan_tnd_kv_exchange((1024,), tuple((2*i, 7-2*i) for i in range(4)))[rank],
-                   split_exchange=True)
+                   use_allgather=True)
     rng = np.random.default_rng(130 + rank)
 
     def tensor(shape):
@@ -138,8 +130,10 @@ def test_packed_key_interval_attention() -> None:
     scale = 576 ** -0.5
     references = None
     with patch("hyper_parallel.core.context_parallel.dsa_interval_runtime.plan_tnd_kv_exchange",
-               return_value=(plan,) * 4):
-        for packed in (False, True):
+               return_value=(plan,) * 4) as planner:
+        for use_gather, packed in ((False, True), (True, False), (True, True)):
+            plan = replace(plan, use_allgather=use_gather)
+            planner.return_value = (plan,) * 4
             def objective(query, full_key, val, rope_q, index_q, index_k, w):
                 with runtime.scope():
                     latent, rope_k = full_key[..., :512], full_key[..., 512:]
@@ -155,10 +149,14 @@ def test_packed_key_interval_attention() -> None:
                     return (out.float().sum() + kl.sum(), out, maximum, summation, kl)
 
             with patch("hyper_parallel.platform.mindspore.platform.inner_comm_all_to_all_v_op",
-                       wraps=inner_comm_all_to_all_v_op) as counter:
+                       wraps=inner_comm_all_to_all_v_op) as counter, \
+                 patch.object(get_platform(), "all_gather_single", wraps=get_platform().all_gather_single) as ag, \
+                 patch.object(get_platform(), "reduce_scatter_single", wraps=get_platform().reduce_scatter_single) as rs:
                 outputs, grads = ms.value_and_grad(objective, grad_position=tuple(range(7)), has_aux=True)(
                     q, key, value, qr, qi, ki, weights)
-            assert counter.call_count == (10 if packed else 14), counter.call_count
+            assert counter.call_count == (0 if use_gather else 5)
+            assert ag.call_count == ((2 if packed else 3) if use_gather else 0)
+            assert rs.call_count == ((3 if packed else 4) if use_gather else 0)
             arrays = [t.float().asnumpy() for t in (*outputs, *grads)]
             if references is None:
                 references = arrays
