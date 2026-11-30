@@ -14,15 +14,18 @@
 # ============================================================================
 """Four-rank HCCL tests for causal-document KV transport and its adjoint."""
 from dataclasses import replace
+from types import SimpleNamespace
 import os
 from typing import Any
 from unittest.mock import patch
 
 import numpy as np
 import mindspore as ms
+from mindspore import ops
 from mindspore.communication import init, get_rank, get_group_size
 from mindspore.communication.management import GlobalComm
 
+from hyper_parallel.core.context_parallel.dsa_interval_runtime import DSAIntervalRuntime
 from hyper_parallel.platform.mindspore.autograd_compat import enable_mindspore_backward_compat
 from hyper_parallel.platform.mindspore.platform import inner_comm_all_to_all_v_op
 from hyper_parallel.core.context_parallel.tnd_kv_exchange import (
@@ -105,3 +108,60 @@ def test_tnd_kv_partial_exchange() -> None:
                     print(f"KV_COLLECTIVES rank={rank} dtype={dtype} global_remote={plan.global_remote_rows} "
                           f"idle={sum(plan.send_rows) == sum(plan.recv_rows) == 0} "
                           f"forward={len(forward)} ms_grad_total={len(forward + reverse)} explicit_reverse={len(reverse)}", flush=True)
+
+
+def test_packed_key_interval_attention() -> None:
+    """Compare real SFA and KL outputs, distinct input adjoints and physical exchanges."""
+    ms.set_context(mode=ms.PYNATIVE_MODE, device_target="Ascend",
+                   device_id=int(os.environ.get("DEVICE_ID", os.environ.get("LOCAL_RANK", "0"))))
+    init()
+    enable_mindspore_backward_compat()
+    rank = get_rank()
+    assert get_group_size() == 4
+    mesh = SimpleNamespace(get_group=lambda: GlobalComm.WORLD_COMM_GROUP,
+                           get_local_rank=lambda: rank, size=lambda: 4)
+    runtime = DSAIntervalRuntime(mesh, share_key_value=True)
+    meta = SimpleNamespace(_hp_compact_ends=(1024,), _hp_fold_pairs=None)
+    plan = replace(plan_tnd_kv_exchange((1024,), tuple((2*i, 7-2*i) for i in range(4)))[rank],
+                   split_exchange=True)
+    rng = np.random.default_rng(130 + rank)
+
+    def tensor(shape):
+        return ms.Tensor(rng.normal(0, 0.1, shape).astype(np.float32), ms.bfloat16)
+
+    q, key, qr = tensor((256, 32, 512)), tensor((256, 1, 576)), tensor((256, 32, 64))
+    value = ms.Tensor(key[..., :512].asnumpy(), ms.bfloat16)
+    qi, ki, weights = tensor((256, 16, 128)), tensor((256, 1, 128)), tensor((256, 16))
+    rows = np.concatenate([np.arange(chunk*128, (chunk+1)*128) for chunk in plan.pairs[rank]])
+    indices = np.broadcast_to(np.arange(2048, dtype=np.int32), (256, 1, 2048))
+    indices = ms.Tensor(np.where(indices <= rows[:, None, None], indices, -1).astype(np.int32))
+    scale = 576 ** -0.5
+    references = None
+    with patch("hyper_parallel.core.context_parallel.dsa_interval_runtime.plan_tnd_kv_exchange",
+               return_value=(plan,) * 4):
+        for packed in (False, True):
+            def objective(query, full_key, val, rope_q, index_q, index_k, w):
+                with runtime.scope():
+                    latent, rope_k = full_key[..., :512], full_key[..., 512:]
+                    if packed:
+                        outputs = runtime.attention_packed_key(ops.sparse_flash_attention, query, full_key,
+                            val, indices, scale, rope_q, meta, meta, 2)
+                    else:
+                        outputs = runtime.attention(ops.sparse_flash_attention, query, latent, val,
+                            indices, scale, rope_q, rope_k, meta, meta, 2)
+                    out, maximum, summation = outputs
+                    kl = runtime.indexer_loss(query, latent, index_q, index_k, w, indices,
+                                              maximum, summation, scale, rope_q, rope_k, meta, meta)
+                    return (out.float().sum() + kl.sum(), out, maximum, summation, kl)
+
+            with patch("hyper_parallel.platform.mindspore.platform.inner_comm_all_to_all_v_op",
+                       wraps=inner_comm_all_to_all_v_op) as counter:
+                outputs, grads = ms.value_and_grad(objective, grad_position=tuple(range(7)), has_aux=True)(
+                    q, key, value, qr, qi, ki, weights)
+            assert counter.call_count == (10 if packed else 14), counter.call_count
+            arrays = [t.float().asnumpy() for t in (*outputs, *grads)]
+            if references is None:
+                references = arrays
+            else:
+                for actual, expected in zip(arrays, references):
+                    np.testing.assert_allclose(actual, expected, rtol=0.005, atol=1e-4)

@@ -183,6 +183,32 @@ class DSAIntervalRuntime:
         value_slot = "main_kv" if self.share_key_value else "value"
         values = block_views(self._bank(state, value_slot, value, True), state.plan)
         ropes = block_views(self._bank(state, "key_rope", kr, True), state.plan)
+        return self._attention_blocks(function, state, query, keys, values, indices, scale, qr, ropes, mode)
+
+    def attention_packed_key(self, function: Any, query: Any, key: Any, value: Any,
+                             indices: Any, scale: float, qr: Any, qmeta: Any, kmeta: Any, mode: int) -> tuple:
+        """Exchange the concatenated latent and rotary key with one shared adjoint."""
+        query, key, value, indices, qr = map(_local, (query, key, value, indices, qr))
+        width = query.shape[-1]
+        if key.shape[-1] != width + qr.shape[-1]:
+            raise ValueError("Packed interval key must contain the latent and rotary components.")
+        state = self._state(query, qmeta, kmeta)
+        bank = self._bank(state, "packed_key", key, differentiable=True)
+        latent = bank.narrow(-1, 0, width)
+        rotary = bank.narrow(-1, width, qr.shape[-1])
+        # The teacher consumes detached views. V borrows latent data but has
+        # its own local projection input and must retain its independent adjoint.
+        for slot, view in (("main_kv", latent), ("key_rope", rotary)):
+            signature = (tuple(key.shape[:-1]) + (view.shape[-1],), key.dtype)
+            state.banks[slot] = (signature, view.detach())
+        value_slot = "main_kv" if self.share_key_value else "value"
+        values = block_views(self._bank(state, value_slot, value, True), state.plan)
+        return self._attention_blocks(function, state, query, block_views(latent, state.plan),
+                                      values, indices, scale, qr, block_views(rotary, state.plan), mode)
+
+    @staticmethod
+    def _attention_blocks(function, state, query, keys, values, indices, scale, qr, ropes, mode):
+        """Apply SFA to both folded blocks using compact bank coordinates."""
         results = []
         width = state.plan.local_rows // 2
         for slot, (cq, ck) in enumerate(state.metadata):

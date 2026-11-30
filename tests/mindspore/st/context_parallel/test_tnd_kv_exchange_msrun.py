@@ -25,3 +25,11 @@ def test_tnd_kv_partial_exchange_msrun() -> None:
     """Run real all-to-all traffic and backward on four Ascend ranks."""
     worker = str(Path(__file__).with_name("tnd_kv_exchange.py"))
     parallel_run([MindSporeCase(worker, "test_tnd_kv_partial_exchange", 19023, 4, 4)])
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_packed_key_interval_attention_msrun() -> None:
+    """Exercise the packed attention key and its adjoint on four ranks."""
+    worker = str(Path(__file__).with_name("tnd_kv_exchange.py"))
+    parallel_run([MindSporeCase(worker, "test_packed_key_interval_attention", 19024, 4, 4)])
