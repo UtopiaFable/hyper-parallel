@@ -16,7 +16,7 @@
 import importlib
 import os
 import sys
-from typing import Any, NamedTuple, Optional, Tuple
+from typing import Any, NamedTuple, Optional, Sequence, Tuple
 
 import mindspore as ms # pylint: disable=C0415
 
@@ -50,6 +50,8 @@ _CUSTOM_OP_SOURCES = [
     os.path.join(_CC_DIR, "situ_glu_grad.cc"),
     os.path.join(_CC_DIR, "lightning_indexer_v2.cc"),
     os.path.join(_CC_DIR, "pool_key_indexer.cc"),
+    os.path.join(_CC_DIR, "index_pool_dense_kl_tile.cc"),
+    os.path.join(_CC_DIR, "index_pool_dense_kl_loss_grad.cc"),
     os.path.join(_CC_DIR, "flash_attention_varlen_v4.cc"),
     os.path.join(_CC_DIR, "sparse_flash_mla.cc"),
     os.path.join(_CC_DIR, "sparse_flash_mla_grad.cc"),
@@ -156,7 +158,7 @@ else:
     # project convention (probe one new symbol, let the import path rebuild); a large job can
     # set HP_CUSTOM_OPS_NO_AUTO_REBUILD=1 and rebuild once beforehand instead, because hundreds
     # of ranks queueing on one shared build lock turns a slow build into an apparent hang.
-    if not hasattr(_custom_ops, "npu_pool_key_indexer"):
+    if not hasattr(_custom_ops, "npu_index_pool_dense_kl_loss_grad_aclnn"):
         _custom_ops = _build_custom_ops()
     elif (enhance_indexer_available()
           and not hasattr(_custom_ops, "npu_lightning_indexer_enhance")
@@ -1517,6 +1519,19 @@ def run_chunk_kda_stages(
     if final is not None and state_v_first:
         final = final.swapaxes(-1, -2)
     return out, final
+
+
+def npu_index_pool_dense_kl_loss_grad(
+    query: ms.Tensor, key: ms.Tensor, weights: ms.Tensor, teacher_query: ms.Tensor, teacher_key: ms.Tensor,
+    softmax_max: ms.Tensor, softmax_sum: ms.Tensor, documents: Sequence[int], pool_size: int, scale: float,
+    query_block: int, pool_block: int,
+) -> tuple[ms.Tensor, ms.Tensor, ms.Tensor, ms.Tensor]:
+    """Dispatch a complete pooled Dense KL evaluation to the MindSpore extension."""
+    return _custom_ops.npu_index_pool_dense_kl_loss_grad_aclnn(
+        query, key, weights, teacher_query, teacher_key, softmax_max, softmax_sum,
+        documents, pool_size, scale, query_block, pool_block,
+    )
+
 
 def npu_pool_key_indexer(query: ms.Tensor, key: ms.Tensor, weights: ms.Tensor,
                          tail_count: int, topk: int, pool_size: int) -> ms.Tensor:
