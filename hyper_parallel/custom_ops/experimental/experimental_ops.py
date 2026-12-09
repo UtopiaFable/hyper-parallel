@@ -625,6 +625,12 @@ def npu_sparse_flash_mla_grad(
     )
 
 
+def npu_pool_key_indexer(query: Tensor, key: Tensor, weights: Tensor, tail_count: int,
+                         topk: int, pool_size: int) -> Tensor:
+    """Run local BF16/FP16 BSND PoolKeyIndexer V2 with a uniform per-batch tail count."""
+    return _platform.custom_ops.npu_pool_key_indexer(query, key, weights, tail_count, topk, pool_size)
+
+
 def npu_sparse_lightning_indexer_kl_loss_grad(
         query,
         key,

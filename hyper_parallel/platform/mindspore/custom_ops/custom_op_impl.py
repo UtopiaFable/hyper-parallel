@@ -49,6 +49,7 @@ _CUSTOM_OP_SOURCES = [
     os.path.join(_CC_DIR, "situ_glu.cc"),
     os.path.join(_CC_DIR, "situ_glu_grad.cc"),
     os.path.join(_CC_DIR, "lightning_indexer_v2.cc"),
+    os.path.join(_CC_DIR, "pool_key_indexer.cc"),
     os.path.join(_CC_DIR, "flash_attention_varlen_v4.cc"),
     os.path.join(_CC_DIR, "sparse_flash_mla.cc"),
     os.path.join(_CC_DIR, "sparse_flash_mla_grad.cc"),
@@ -155,7 +156,7 @@ else:
     # project convention (probe one new symbol, let the import path rebuild); a large job can
     # set HP_CUSTOM_OPS_NO_AUTO_REBUILD=1 and rebuild once beforehand instead, because hundreds
     # of ranks queueing on one shared build lock turns a slow build into an apparent hang.
-    if not hasattr(_custom_ops, "npu_situ_glu"):
+    if not hasattr(_custom_ops, "npu_pool_key_indexer"):
         _custom_ops = _build_custom_ops()
     elif (enhance_indexer_available()
           and not hasattr(_custom_ops, "npu_lightning_indexer_enhance")
@@ -1516,3 +1517,17 @@ def run_chunk_kda_stages(
     if final is not None and state_v_first:
         final = final.swapaxes(-1, -2)
     return out, final
+
+def npu_pool_key_indexer(query: ms.Tensor, key: ms.Tensor, weights: ms.Tensor,
+                         tail_count: int, topk: int, pool_size: int) -> ms.Tensor:
+    """Select token indices using the local BSND PoolKeyIndexer V2 vendor operator."""
+    if query.ndim != 4 or key.ndim != 4 or weights.shape != query.shape[:3]:
+        raise ValueError("PoolKeyIndexer expects BSND query/key and BSN weights.")
+    if topk <= 0 or pool_size <= 0 or topk % pool_size or not 0 <= tail_count < pool_size:
+        raise ValueError("PoolKeyIndexer requires a positive divisible budget and a valid per-sample tail.")
+    query, key, weights = _ensure_contiguous(query, key, weights)
+    # PoolKeyIndexer checks the batch stride even for B=1. A prefix of a
+    # gathered bank can be contiguous to MindSpore but retain a singleton stride.
+    if key.stride(0) != key.shape[1] * key.shape[2] * key.shape[3]:
+        key = key + 0
+    return _custom_ops.npu_pool_key_indexer(query, key, weights, tail_count, topk, pool_size)
