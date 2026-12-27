@@ -395,9 +395,9 @@ def _cann_dense_kl(
     maximum: torch.Tensor, total: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
     query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
     *, scale: float, loss_coeff: float,
-    student_lse: Callable | None = None,
+    student_lse: Callable | None = None, fused_only: bool = False,
 ) -> torch.Tensor:
-    """Compute the unclipped dense KL value while retaining CANN indexer gradients."""
+    """Keep fused gradients, optionally accepting the probability floor on the scalar."""
     if student_lse is None:
         indexer_stats = dsa_dense_indexer_lse(x, index_key, weights, query_lengths=query_ends, key_lengths=key_ends)
     else:
@@ -407,6 +407,8 @@ def _cann_dense_kl(
         query_rope=query_rope, key_rope=key_rope, query_lengths=query_ends, key_lengths=key_ends,
         loss_coefficient=loss_coeff,
     )
+    if fused_only:
+        return fused_loss
     with torch.no_grad():
         loss = _native_dense_kl(
             x, index_key, weights, query, key, maximum, total, query_rope, key_rope,
@@ -423,11 +425,11 @@ def _stable_fused_loss(fused_loss: torch.Tensor, loss: torch.Tensor) -> torch.Te
     return loss + (fused_loss - fused_loss.detach())
 
 
-def _load_cann_dense_kl() -> DenseDsaKlFn:
+def _load_cann_dense_kl(*, fused_only: bool = False) -> DenseDsaKlFn:
     extension = require_package("torch_npu")
     require_symbol(extension, "npu_dense_lightning_indexer_softmax_lse")
     require_symbol(extension, "npu_dense_lightning_indexer_grad_kl_loss")
-    return _cann_dense_kl
+    return partial(_cann_dense_kl, fused_only=True) if fused_only else _cann_dense_kl
 
 
 def _native_packed_kl(
@@ -464,15 +466,17 @@ def _native_packed_kl(
     return loss * (loss_coeff / x.shape[0])
 
 
-def _load_cann_packed_kl() -> PackedDsaKlFn:
+def _load_cann_packed_kl(*, fused_only: bool = False) -> PackedDsaKlFn:
     extension = require_package("torch_npu")
     require_symbol(extension, "npu_sparse_lightning_indexer_grad_kl_loss")
-    return _cann_packed_kl
+    return partial(_cann_packed_kl, fused_only=True) if fused_only else _cann_packed_kl
 
 
-def _cann_packed_kl(*args: Any, **kwargs: Any) -> torch.Tensor:
-    """Return stable sparse KL with CANN's precomputed student gradients."""
+def _cann_packed_kl(*args: Any, fused_only: bool = False, **kwargs: Any) -> torch.Tensor:
+    """Use the kernel scalar only when the caller explicitly selects cann_fused."""
     fused_loss = fused_packed_kl(*args, **kwargs)
+    if fused_only:
+        return fused_loss
     with torch.no_grad():
         loss = _native_packed_kl(*args, **kwargs)
     return _stable_fused_loss(fused_loss, loss)
@@ -706,6 +710,8 @@ def register_dsa_indexer_kl(registry: OpRegistry) -> None:
         DSA_DENSE_KL, name="native", devices=("cpu", "cuda", "npu"), load=lambda: _native_dense_kl,
     )
     registry.register_impl(DSA_DENSE_KL, name="cann", devices=("npu",), load=_load_cann_dense_kl)
+    for spec, loader in ((DSA_PACKED_KL, _load_cann_packed_kl), (DSA_DENSE_KL, _load_cann_dense_kl)):
+        registry.register_impl(spec, name="cann_fused", devices=("npu",), load=partial(loader, fused_only=True))
     registry.register_impl(
         DSA_INDEXER_KL, name="cann", devices=("npu",),
         load=partial(load_cann, _cann_kl, "sparse_lightning_indexer_kl_loss_grad",

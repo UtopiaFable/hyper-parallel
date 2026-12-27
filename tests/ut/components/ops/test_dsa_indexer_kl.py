@@ -69,6 +69,21 @@ class TestDsaIndexerKlPrecision(unittest.TestCase):
                 for tensor, gradient in ((query, 2), (key, 3), (weights, 5)):
                     torch.testing.assert_close(tensor.grad, torch.full_like(tensor, gradient * 0.7))
 
+    def test_fused_only_preserves_kernel_scalar_and_gradients(self) -> None:
+        """Training can consume the CANN scalar without replaying a second teacher."""
+        x = torch.ones(1, requires_grad=True)
+        with patch.object(implementation, "fused_packed_kl", return_value=x.sum() * 2), patch.object(
+            implementation, "_native_packed_kl", side_effect=AssertionError
+        ):
+            sparse = implementation._cann_packed_kl(*([x] * 14), fused_only=True)
+        with patch.object(implementation, "dsa_dense_indexer_lse", return_value=(x, x)), patch.object(
+            implementation, "dsa_dense_indexer_kl_loss", return_value=x.sum() * 3
+        ), patch.object(implementation, "_native_dense_kl", side_effect=AssertionError):
+            dense = implementation._cann_dense_kl(*([x] * 11), scale=1., loss_coeff=1., fused_only=True)
+        self.assertEqual((sparse.item(), dense.item()), (2., 3.))
+        (dense + sparse).backward()
+        torch.testing.assert_close(x.grad, torch.full_like(x, 5.))
+
     def test_native_forward_and_gradients(self) -> None:
         """Check outputs, all differentiable arguments, discrete metadata and input immutability."""
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
