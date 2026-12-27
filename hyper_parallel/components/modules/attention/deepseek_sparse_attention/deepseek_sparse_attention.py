@@ -39,6 +39,7 @@ from hyper_parallel.components.attention_layout import resolve_packed_sequence_l
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanConfig
 from hyper_parallel.distributed.module_binding import ParallelBinding
+from .sequence import DSASequence
 
 
 def cumulative_length_tensors(query_ends: tuple[int, ...], key_ends: tuple[int, ...],
@@ -350,7 +351,10 @@ def _deepseek_v32_dense_attention(
 ) -> torch.Tensor:
     """Run MLA FA and dense Indexer KL with the pre-resolved loss coefficient."""
     query, compressed_kv, query_rope, key_rope = attention_states
-    projected_kv = module.kv_b_proj(compressed_kv.squeeze(2)).view(
+    projected_kv = module.kv_b_proj(compressed_kv.squeeze(2))
+    if module.dsa_sequence is not None:
+        projected_kv = module._gather_tp(projected_kv, 2)
+    projected_kv = projected_kv.view(
         *compressed_kv.shape[:2], query.shape[2], module.qk_nope_head_dim + module.v_head_dim,
     )
     key, value = projected_kv.split((module.qk_nope_head_dim, module.v_head_dim), dim=-1)
@@ -400,6 +404,11 @@ class DeepseekSparseAttentionModule(nn.Module):
                 )
             self._tp_size = bound_size
             self._tp_group = tp.get_group() if bound_size > 1 else None
+            if bound_size > 1 and getattr(self.config, "dsa_tp_sequence", False):
+                if (self.indexer_load_balance != "none" or self.main_kv_comm != "all_gather"
+                        or self.index_k_comm != "all_gather"):
+                    raise ValueError("TP-sequence DSA requires AllGather without worker redistribution")
+                self.dsa_sequence = DSASequence(mesh, tp, self.kv_cp_size)
 
     def _gather_tp(self, tensor: torch.Tensor, dim: int) -> torch.Tensor:
         """Concatenate one head shard across the borrowed TP group."""
@@ -445,6 +454,8 @@ class DeepseekSparseAttentionModule(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         """Prepare full-head detached operands for the indexer KL."""
         teacher = prepare_indexer_teacher(query, key, query_rope, key_rope, maximum, total)
+        if self.dsa_sequence is not None:
+            return teacher
         return self.gather_teacher_heads(*teacher, dense=dense)
 
     def _align_tokens(self, tensor: torch.Tensor, dim: int, tokens: int) -> torch.Tensor:
@@ -716,6 +727,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         self._config_initialization = module is None or getattr(module, "_config_initialization", False)
         self._tp_size = (context or {}).get("tp_size", 1)
         self._tp_group = None
+        self.dsa_sequence = None
         self.kv_cp_size, self.kv_cp_strategy = kv_cp_size, kv_cp_strategy
         self.cp_comm_overlap = cp_comm_overlap
         if not isinstance(exclude_indexer_recompute, bool):
@@ -1091,10 +1103,13 @@ class DeepseekSparseAttentionModule(nn.Module):
             host_lengths: Matching host cumulative ends, avoiding device synchronization.
         """
         if use_dense:
-            return _deepseek_v32_dense_attention(
+            output = _deepseek_v32_dense_attention(
                 self, index_states, attention_states, host_lengths or sequence_lengths,
                 aux_loss_coefficient=aux_loss_coefficient,
-            ).flatten(2)
+            )
+            if self.dsa_sequence is not None:
+                output = self.dsa_sequence.tp.sequence_to_head(output)
+            return output.flatten(2)
         # SFA forward, detached KL teacher and SFA backward share one layout.
         # Saving the original strided views would repeat these large copies.
         query, key, query_rope, key_rope = attention_states
@@ -1107,6 +1122,8 @@ class DeepseekSparseAttentionModule(nn.Module):
             output, flattened, attention_states, topk, (maximum, total), *(host_lengths or sequence_lengths),
             aux_loss_coefficient=aux_loss_coefficient,
         )
+        if self.dsa_sequence is not None:
+            output = self.dsa_sequence.tp.sequence_to_head(output)
         heads = output.shape[2]
         weight = self.kv_b_proj.weight.view(
             heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank,
@@ -1131,19 +1148,24 @@ class DeepseekSparseAttentionModule(nn.Module):
         **kwargs: Any,
     ) -> tuple[torch.Tensor, None] | tuple[torch.Tensor, None, IndexShareState]:
         """Run attention, returning state as a third value for configured sharing layers."""
-        if kwargs.get("dsa_fold_plan") is not None and self.kv_cp_size == 1:
+        if kwargs.get("dsa_fold_plan") is not None and self.kv_cp_size == 1 and self.dsa_sequence is None:
             raise ValueError("DSA folding requires a bound sequence group")
         use_dense = self.use_dense_attention()
         position_ids = self.prepare_position_ids(hidden_states, position_ids)
-        metadata = self.preflight_attention(
-            hidden_states, attention_mask, past_key_values, position_ids, actual_seq_len, kwargs,
-            use_dense=use_dense,
-        )
         position_embeddings = self.prepare_positions(hidden_states, position_embeddings)
         coefficient = self.aux_loss_coefficient if self.training and not self.freeze_dsa else 0.0
-        inputs = self.exchange_attention(self.prepare_attention_inputs(
-            hidden_states, position_embeddings, metadata, use_dense=use_dense,
-        ))
+        if self.dsa_sequence is None:
+            metadata = self.preflight_attention(
+                hidden_states, attention_mask, past_key_values, position_ids, actual_seq_len, kwargs,
+                use_dense=use_dense,
+            )
+            inputs = self.exchange_attention(self.prepare_attention_inputs(
+                hidden_states, position_embeddings, metadata, use_dense=use_dense,
+            ))
+        else:
+            self._validate_forward_inputs(hidden_states, attention_mask, past_key_values, position_ids, kwargs)
+            inputs = self.dsa_sequence.exchange(self, hidden_states, position_embeddings, actual_seq_len, kwargs, use_dense)
+            coefficient /= self._tp_size
         index_states, topk, state = self._select_indices(inputs, index_state)
         output = self.run_attention(
             index_states, inputs.attention_states, inputs.metadata.sequence_lengths,

@@ -15,11 +15,13 @@
 """V3.2 decoder tests with real native DSA kernels."""
 
 import unittest
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
 
 from hyper_parallel.components.modules import DeepseekSparseAttention
+from hyper_parallel.components.modules.attention.deepseek_sparse_attention.sequence import DSASequence, _IndexerSlice
 from hyper_parallel.models.deepseek_v32.adapter.decoder import DSADecoderLayer
 from tests.ut.components.modules.test_dsa_indexer_share import config
 
@@ -36,6 +38,23 @@ def decoder(config_obj, index):
 
 class TestDecoder(unittest.TestCase):
     """Exercise the actual per-layer return contract."""
+
+    def test_tp_sequence_gradient_and_topology(self) -> None:
+        """Replicated Indexer gradients must include rows owned by other TP ranks."""
+        tp = Mock(ndim=1)
+        tp.size.return_value = 2
+        tp.get_local_rank.return_value = 1
+        ctx = DSASequence(tp, tp, 1)
+        x = torch.randn(1, 6, 4, requires_grad=True)
+        local = _IndexerSlice.apply(x, ctx.tp.mesh)
+        torch.testing.assert_close(local, x[:, 3:])
+        with patch("torch.distributed._functional_collectives.all_gather_tensor",
+                   return_value=torch.cat((x[:, :3], local), 1)), patch(
+                       "torch.distributed._functional_collectives.wait_tensor", side_effect=lambda value: value):
+            local.backward(local.detach())
+        torch.testing.assert_close(x.grad, x)
+        with self.assertRaisesRegex(ValueError, "divisible"):
+            ctx.exchange(nn.Identity(), x[:, :5], None, None, {}, False)
 
     def test_short_group_and_resume(self) -> None:
         """Only live intra-group edges carry state, including after restoration."""
