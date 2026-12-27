@@ -47,7 +47,7 @@ class DSASequence:
             raise ValueError("DSA requires a CP-major TP-minor sequence mesh")
 
     def exchange(self, module: torch.nn.Module, hidden: torch.Tensor, positions: tuple | None,
-                 lengths: Any, kwargs: dict, dense: bool) -> Any:
+                 lengths: Any, kwargs: dict, dense: bool, cached_kv: tuple | None = None) -> Any:
         """Keep local MLA weights sharded and gather only the sequence-sharded banks."""
         from .cp_deepseek_sparse_attention import (  # pylint: disable=import-outside-toplevel
             _gather_key_banks, build_cp_sequence_metadata,
@@ -64,6 +64,8 @@ class DSASequence:
             batch_size=hidden.shape[0], local_seq_len=hidden.shape[1] // self.tp.size, device=hidden.device,
             cp_size=self.context.size, cp_rank=self.context.rank, actual_seq_len=lengths, kwargs=kwargs,
         )
+        if cached_kv is not None:
+            return module.prepare_mtp_query(hidden, positions, metadata, dense, cached_kv)
         index, states = module.prepare_attention(hidden, positions, use_dense=dense)
         q, kv, qr, kr = states
         if q.shape[2] * self.tp.size != module.num_heads:

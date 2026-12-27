@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, replace
 from functools import lru_cache
 import math
 from typing import Any
@@ -191,6 +191,7 @@ class IndexShareState:
     query_shape: tuple[int, int]
     index_topk: int
     device: torch.device
+    mtp_kv: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     def topk(self) -> torch.Tensor | None:
@@ -848,14 +849,23 @@ class DeepseekSparseAttentionModule(nn.Module):
             raise NotImplementedError("DeepseekSparseAttention does not expose attention weights")
 
     def _project_attention_states(
-        self, hidden_states: torch.Tensor, *, use_dense: bool = False,
+        self, hidden_states: torch.Tensor, *, use_dense: bool = False, cached_kv: tuple | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Project local states inside the attention/block FSDP boundary."""
         batch_size, seq_length = hidden_states.shape[:-1]
-        q_latent, latent_kv, key_rope = torch.split(
-            self.linear_qkv(hidden_states),
-            (self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim), dim=-1,
-        )
+        if cached_kv is None:
+            q_latent, latent_kv, key_rope = torch.split(
+                self.linear_qkv(hidden_states),
+                (self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim), dim=-1,
+            )
+            latent_kv = self.kv_a_layernorm(latent_kv).view(batch_size, seq_length, 1, self.kv_lora_rank)
+            key_rope = key_rope.view(batch_size, seq_length, 1, self.qk_rope_head_dim)
+        else:
+            latent_kv, key_rope = cached_kv
+            bias = self.linear_qkv.bias
+            q_latent = hidden_states @ self.linear_qkv.weight[:self.q_lora_rank].T
+            if bias is not None:
+                q_latent = q_latent + bias[:self.q_lora_rank]
         q_resid = self.q_a_layernorm(q_latent)
         projected = self.q_b_proj(q_resid)
         heads = projected.shape[-1] // self.qk_head_dim
@@ -871,9 +881,20 @@ class DeepseekSparseAttentionModule(nn.Module):
                 batch_size=batch_size, seq_length=seq_length,
                 input_dim=self.qk_nope_head_dim, output_dim=self.kv_lora_rank,
             )
-        latent_kv = self.kv_a_layernorm(latent_kv).view(batch_size, seq_length, 1, self.kv_lora_rank)
-        key_rope = key_rope.view(batch_size, seq_length, 1, self.qk_rope_head_dim)
         return q_resid, (query, latent_kv, query_rope, key_rope)
+
+    def prepare_mtp_query(
+        self, hidden: torch.Tensor, positions: tuple | None, metadata: SparseAttentionSequenceMetadata,
+        dense: bool, cached_kv: tuple,
+    ) -> SparseAttentionInputs:
+        """Reuse a Full depth's differentiable bank after normalization, RoPE and CP."""
+        _, (query, latent, rotary, key_rope) = self._project_attention_states(
+            hidden, use_dense=dense, cached_kv=cached_kv)
+        rotary, _ = _apply_attention_rope(rotary, rotary, positions, interleaved=self.rotary_interleaved)
+        if self.dsa_sequence is not None:
+            query = self.dsa_sequence.tp.head_to_sequence(query)
+            rotary = self.dsa_sequence.tp.head_to_sequence(rotary)
+        return SparseAttentionInputs((), (query, latent, rotary, key_rope), metadata, dense)
 
     def _project_index_states(
         self,
@@ -1155,6 +1176,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         position_ids: torch.Tensor | None = None,
         actual_seq_len: torch.Tensor | Sequence[int] | None = None,
         index_state: IndexShareState | None = None,
+        mtp_share_kv: bool = False,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, None] | tuple[torch.Tensor, None, IndexShareState]:
         """Run attention, returning state as a third value for configured sharing layers."""
@@ -1164,19 +1186,26 @@ class DeepseekSparseAttentionModule(nn.Module):
         position_ids = self.prepare_position_ids(hidden_states, position_ids)
         position_embeddings = self.prepare_positions(hidden_states, position_embeddings)
         coefficient = self.aux_loss_coefficient if self.training and not self.freeze_dsa else 0.0
+        cached = index_state.mtp_kv if mtp_share_kv and self.indexer is None and index_state is not None else None
         if self.dsa_sequence is None:
             metadata = self.preflight_attention(
                 hidden_states, attention_mask, past_key_values, position_ids, actual_seq_len, kwargs,
                 use_dense=use_dense,
             )
-            inputs = self.exchange_attention(self.prepare_attention_inputs(
-                hidden_states, position_embeddings, metadata, use_dense=use_dense,
-            ))
+            if cached is not None:
+                inputs = self.prepare_mtp_query(hidden_states, position_embeddings, metadata, use_dense, cached)
+            else:
+                inputs = self.exchange_attention(self.prepare_attention_inputs(
+                    hidden_states, position_embeddings, metadata, use_dense=use_dense,
+                ))
         else:
             self._validate_forward_inputs(hidden_states, attention_mask, past_key_values, position_ids, kwargs)
-            inputs = self.dsa_sequence.exchange(self, hidden_states, position_embeddings, actual_seq_len, kwargs, use_dense)
+            inputs = self.dsa_sequence.exchange(
+                self, hidden_states, position_embeddings, actual_seq_len, kwargs, use_dense, cached)
             coefficient /= self._tp_size
         index_states, topk, state = self._select_indices(inputs, index_state)
+        if mtp_share_kv and state is not None and self.indexer is not None:
+            state = replace(state, mtp_kv=(inputs.attention_states[1], inputs.attention_states[3]))
         cache = state.selection if state is not None and isinstance(state.selection, TopKCache) else None
         with share_topk(cache):
             output = self.run_attention(
