@@ -19,6 +19,7 @@ import unittest
 import torch
 
 from hyper_parallel.distributed.context_parallel.dsa_fold import DSAFoldPlan, operator_weights
+from hyper_parallel.distributed.context_parallel.dsa_calibration import fit_pairing_cost
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_deepseek_sparse_attention import (
     _pack_key_prefixes,
 )
@@ -26,6 +27,17 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_de
 
 class TestDSAFold(unittest.TestCase):
     """Check causal visibility in natural document coordinates."""
+
+    def test_cost_calibration(self) -> None:
+        """Measured terms must round-trip into the owner planner without per-model scaling."""
+        timings = {"indexer": 1., "sfa": 2., "indexer_loss": 3., "sfa_grad": 4.}
+        rows = [{"ends": (i, 16), "start": 4, "stop": 8, "layout_id": i,
+                 "status": "ok", "operator_times": timings} for i in range(1, 6)]
+        cost, errors = fit_pairing_cost(rows, 4)
+        self.assertLess(max(errors.values()), 1e-10)
+        self.assertEqual(len(DSAFoldPlan.build((5, 16), 2, topk=4, cost=cost).pairs), 2)
+        with self.assertRaises(ValueError):
+            fit_pairing_cost(rows[:2], 4)
 
     def test_all_queries_and_duplicate_keys(self) -> None:
         """Each prefix must end exactly at the natural query position."""
