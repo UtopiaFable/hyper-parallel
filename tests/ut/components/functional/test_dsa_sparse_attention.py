@@ -85,6 +85,27 @@ class TestSparseAttentionAutograd(unittest.TestCase):
             self.assertEqual(gradient(*range(10)), tuple(range(6)))
         self.assertEqual(gradient_op.call_args.args, (*range(8), None, 8, 9))
 
+    def test_dispatcher_gradient_preserves_scale_and_block_size(self) -> None:
+        """Torch dispatcher packets hide the position of sinks from inspect.signature."""
+        extension = ModuleType("cann_ops_transformer.ops")
+        modules = {"torch_npu": ModuleType("torch_npu"), "cann_ops_transformer.ops": extension}
+        inputs = "Tensor q, Tensor k, Tensor? v, Tensor ids, Tensor dy, Tensor y, Tensor maximum, Tensor total"
+        scale_args = "float scale_value, int sparse_block_size"
+        cases = {
+            "positional": f"Tensor? sinks, {scale_args}",
+            "keyword": f"{scale_args}, *, Tensor? sinks=None",
+            "absent": scale_args,
+        }
+        x = torch.ones(1)
+        with torch.library._scoped_library("hp_test_sfag", "FRAGMENT") as library, patch.dict(sys.modules, modules):
+            for name, tail in cases.items():
+                with self.subTest(schema=name):
+                    library.define(f"{name}({inputs}, {tail}) -> (float, int)")
+                    library.impl(name, lambda *args: args[-2:], "CPU")
+                    extension.sparse_flash_attention_grad = getattr(torch.ops.hp_test_sfag, name)
+                    gradient = _load_sparse_attention_grad()
+                    self.assertEqual(gradient(x, x, None, x, x, x, x, x, 0.5, 1), (0.5, 1))
+
     def test_required_value_native_api_uses_current_optional_value_extension(self):
         """TorchNPU 2.10's existing but incompatible API must not win selection."""
         backend = ModuleType("torch_npu")

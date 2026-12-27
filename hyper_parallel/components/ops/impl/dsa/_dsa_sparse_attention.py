@@ -24,6 +24,17 @@ import torch.nn.functional as F
 from einops import rearrange
 
 
+def _has_positional_sinks(grad_op: Any) -> bool:
+    """Check the extension ABI before passing scale in the ninth positional slot."""
+    # Torch dispatcher packets expose only *args and **kwargs to inspect.signature.
+    schema = getattr(getattr(grad_op, "default", grad_op), "_schema", None)
+    if isinstance(schema, torch.FunctionSchema):
+        args = schema.arguments
+        return len(args) > 8 and args[8].name == "sinks" and not args[8].kwarg_only
+    sink = signature(grad_op).parameters.get("sinks")
+    return sink is not None and sink.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+
+
 def _load_sparse_attention_grad():
     """Defer the optional NPU dependency until sparse-attention backward."""
     import torch_npu  # pylint: disable=import-outside-toplevel
@@ -53,8 +64,7 @@ def _load_sparse_attention_grad():
 
         return explicit_value_grad
 
-    sink = signature(sparse_flash_attention_grad).parameters.get("sinks")
-    if sink is None or sink.kind == Parameter.KEYWORD_ONLY:
+    if not _has_positional_sinks(sparse_flash_attention_grad):
         return sparse_flash_attention_grad
 
     def legacy_grad(*args: Any, **kwargs: Any) -> tuple:
