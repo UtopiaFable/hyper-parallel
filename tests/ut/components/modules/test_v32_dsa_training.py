@@ -23,6 +23,10 @@ from torch import nn
 from hyper_parallel.components.modules import DeepseekSparseAttention
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.sequence import DSASequence, _IndexerSlice
+from hyper_parallel.components.modules.attention.deepseek_sparse_attention import deepseek_sparse_attention as dsa
+from hyper_parallel.components.ops.impl.dsa._dsa_sparse_attention import _cann_sparse_attention
+from hyper_parallel.components.ops.impl.dsa.topk_cache import TopKCache, current_cache
+from hyper_parallel.core.activation_memory.api import checkpoint
 from hyper_parallel.models.deepseek_v32.adapter.decoder import DSADecoderLayer
 from tests.ut.components.modules.test_dsa_indexer_share import config
 
@@ -39,6 +43,45 @@ def decoder(config_obj, index):
 
 class TestDecoder(unittest.TestCase):
     """Exercise the actual per-layer return contract."""
+
+    def test_cann_replay_restores_selection_cache(self) -> None:
+        """The CANN adapter must omit the same ID slot from both saved-tensor lists."""
+        q = torch.ones(3, 1, 4, requires_grad=True)
+        ids = TopKCache(torch.zeros(3, 1, 1, dtype=torch.int32))
+        lengths = (torch.tensor([3]), torch.tensor([3]))
+        observed = []
+
+        def fused(query, key, qr, kr, indices, scale, qlen, klen, **_kwargs):
+            observed.append(current_cache(indices))
+            return _cann_sparse_attention(
+                query, key, indices, scale, query_rope=qr, key_rope=kr,
+                query_lengths=qlen, key_lengths=klen, layout="TND",
+                attention_op=lambda x, *args, **kwargs: (x.clone(), torch.ones(1), torch.ones(1)),
+                grad_op=lambda: lambda *args, **kwargs: (torch.ones_like(q), torch.zeros_like(q), None, None, None),
+            )
+
+        with patch.object(dsa, "deepseek_sparse_attention_absorbed", side_effect=fused):
+            out, _, _ = checkpoint(dsa._sparse_kernel, q, q.detach(), None, None, ids, 1., lengths)
+            ids.evict()
+            out.sum().backward()
+        self.assertEqual(observed, [ids, ids])
+        torch.testing.assert_close(q.grad, torch.ones_like(q))
+
+    def test_selective_replay_keeps_kl_outside_checkpoint(self) -> None:
+        """Replaying SFA and FFN must not double the shared student's backward."""
+        cfg = config()
+        plain = nn.Sequential(*(decoder(cfg, i) for i in range(3)))
+        candidate = nn.Sequential(*(decoder(config(dsa_layerwise_indexer_backward=True,
+                                                  dsa_indexer_share_topk_offload=True,
+                                                  dsa_recompute_sfa=True, dsa_recompute_mlp=True), i)
+                                    for i in range(3)))
+        candidate.load_state_dict(plain.state_dict())
+        x = torch.randn(1, 7, 16)
+        plain(x).sum().backward()
+        with patch.object(candidate[0].mlp, "forward", wraps=candidate[0].mlp.forward) as mlp:
+            candidate(x).sum().backward()
+            self.assertEqual(mlp.call_count, 2)
+        torch.testing.assert_close([p.grad for p in plain.parameters()], [p.grad for p in candidate.parameters()])
 
     def test_offload_at_group_tail(self) -> None:
         """No module-global cache is shared across pending microbatches."""

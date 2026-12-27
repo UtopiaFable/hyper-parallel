@@ -35,8 +35,8 @@ from hyper_parallel.components.ops import (
     deepseek_sparse_attention_absorbed, dsa_indexer_kl_dense, dsa_indexer_kl_packed,
     dsa_indexer_packed, multi_latent_attention_with_stats,
 )
-from hyper_parallel.components.ops.impl.dsa.topk_cache import TopKCache, share_topk
-from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
+from hyper_parallel.components.ops.impl.dsa.topk_cache import TopKCache, current_cache, share_topk
+from hyper_parallel.core.activation_memory.api import checkpoint, checkpoint_exclude_wrapper
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanConfig
 from hyper_parallel.distributed.module_binding import ParallelBinding
 from .sequence import DSASequence, SparseAttentionInputs, SparseAttentionSequenceMetadata, cumulative_length_tensors
@@ -270,6 +270,16 @@ def prepare_indexer_teacher(
         Detached Q, K, Q-rope, K-rope, maximum and sum for the existing KL kernel.
     """
     return tuple(tensor.detach() for tensor in (query, key, query_rope, key_rope, maximum, total))
+
+
+def _sparse_kernel(query, key, query_rope, key_rope, selection, scale, lengths):
+    """Checkpoint the local SFA call without retaining a second copy of evicted IDs."""
+    cache = selection if isinstance(selection, TopKCache) else None
+    indices = cache.get() if cache is not None else selection
+    # Replay must save exactly the same tensors as the first SFA invocation.
+    with share_topk(cache):
+        return deepseek_sparse_attention_absorbed(query, key, query_rope, key_rope, indices, scale,
+                                                  *lengths, pad_output=False)
 
 
 def _deepseek_v32_dense_attention(
@@ -1071,9 +1081,14 @@ class DeepseekSparseAttentionModule(nn.Module):
         query, key, query_rope, key_rope = attention_states
         attention_states = (query.contiguous(), key, query_rope.contiguous(), key_rope)
         flattened = tuple(tensor.flatten(0, 1) for tensor in index_states)
-        output, maximum, total = deepseek_sparse_attention_absorbed(
-            *attention_states, topk, self.scaling, *sequence_lengths, pad_output=False,
-        )
+        selection = current_cache(topk) or topk
+        if self.training and getattr(self.config, "dsa_recompute_sfa", False):
+            output, maximum, total = checkpoint(
+                _sparse_kernel, *attention_states, selection, self.scaling, sequence_lengths,
+                use_reentrant=False,
+            )
+        else:
+            output, maximum, total = _sparse_kernel(*attention_states, selection, self.scaling, sequence_lengths)
         output = self._apply_auxiliary_loss(
             output, flattened, attention_states, topk, (maximum, total), *(host_lengths or sequence_lengths),
             aux_loss_coefficient=aux_loss_coefficient,

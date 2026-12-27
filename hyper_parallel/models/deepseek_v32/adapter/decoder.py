@@ -30,6 +30,7 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.group
     collect_indexer_terms, finish_indexer_group,
 )
 from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
+from hyper_parallel.core.activation_memory.api import checkpoint
 
 
 class DSADecoderLayer(nn.Module):
@@ -46,6 +47,7 @@ class DSADecoderLayer(nn.Module):
         roles = _indexer_roles(config, config.num_hidden_layers)
         self.shared = bool(roles and roles[self.layer_idx] == "shared")
         self.early_backward = bool(getattr(config, "dsa_layerwise_indexer_backward", False))
+        self.recompute_mlp = bool(getattr(config, "dsa_recompute_mlp", False))
         self.publish = bool(roles and roles[self.layer_idx + 1:self.layer_idx + 2] == ("shared",))
 
     def forward(
@@ -79,10 +81,18 @@ class DSADecoderLayer(nn.Module):
         hidden = hidden + result[0]
         if early and not self.publish:
             hidden = finish_indexer_group(hidden, terms, params)
-        hidden = hidden + self.mlp(self.post_attention_layernorm(hidden))
+        hidden = hidden + self._feed_forward(hidden)
         if self.publish:
             return (hidden, result[2], terms, params) if early else (hidden, result[2])
         return hidden
+
+    def _feed_forward(self, hidden):
+        if self.training and self.recompute_mlp:
+            return checkpoint(self._normalized_mlp, hidden, use_reentrant=False)
+        return self._normalized_mlp(hidden)
+
+    def _normalized_mlp(self, hidden):
+        return self.mlp(self.post_attention_layernorm(hidden))
 
 
 @module_replacement
