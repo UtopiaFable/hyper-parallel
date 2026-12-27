@@ -374,6 +374,7 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             index_query = _apply_index_query_rope(
                 index_query, inputs.position_embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved,
             )
+            index_query = self.rotate_index(index_query)
         query, _, query_rope, _ = inputs.attention_states
         if not inputs.use_dense:
             # These copies do not depend on returned IDs. Keep them before wait

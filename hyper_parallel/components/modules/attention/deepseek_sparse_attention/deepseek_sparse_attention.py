@@ -110,9 +110,23 @@ class SparseAttentionSequenceMetadata:
         )
 
 
+@lru_cache(maxsize=16)
+@torch.inference_mode(False)
+def _hadamard(width: int, device: torch.device) -> torch.Tensor:
+    """Build a Sylvester matrix once for each local device and power-of-two width."""
+    if width < 1 or width & (width - 1):
+        raise ValueError("Hadamard rotation requires a power-of-two index_head_dim")
+    matrix = torch.ones((1, 1), device="cpu", dtype=torch.float32)
+    while matrix.size(0) < width:
+        matrix = torch.cat((torch.cat((matrix, matrix), 1), torch.cat((matrix, -matrix), 1)))
+    return matrix.to(device)
+
+
 def _config_option(config: Any, name: str) -> Any:
     """Read a HyperParallel override before its model-config alias."""
     override = getattr(config, f"dsa_{name}", None)
+    if override is None and name.startswith("index_"):
+        override = getattr(config, "dsa_indexer_" + name[6:], None)
     return getattr(config, name, None) if override is None else override
 
 
@@ -122,7 +136,8 @@ def _periodic_roles(config: Any, count: int) -> tuple[str, ...] | None:
     offset = _config_option(config, "index_skip_topk_offset")
     if frequency is None and offset is None:
         return None
-    frequency = 4 if frequency is None else frequency
+    if frequency is None:
+        frequency = 1 if getattr(config, "dsa_indexer_skip_topk_offset", None) is not None else 4
     offset = 0 if offset is None else offset
     if (
         not isinstance(frequency, int) or isinstance(frequency, bool) or frequency < 1
@@ -516,10 +531,11 @@ class DeepseekSparseAttentionModule(nn.Module):
                 getattr(config, "index_rope_interleaved", False),
             )
         )
-        self.dsa_loss_coeff = getattr(config, "dsa_loss_coeff", 0.0)
+        self.dsa_loss_coeff = getattr(config, "dsa_loss_coeff", getattr(config, "dsa_indexer_loss_coeff", None) or 0.)
         self.freeze_dsa = bool(getattr(config, "freeze_DSA", getattr(config, "freeze_dsa", False)))
         self.dsa_dense_warm_up = bool(
-            getattr(module, "dsa_dense_warm_up", getattr(config, "dsa_dense_warm_up", False))
+            getattr(module, "dsa_dense_warm_up", getattr(
+                config, "dsa_dense_warm_up", not getattr(config, "dsa_indexer_use_sparse_loss", True)))
         )
         if getattr(module, "param_sink_number", getattr(config, "param_sink_number", 0)) > 0:
             raise ValueError("DeepseekSparseAttention does not support the parameter-sink path")
@@ -629,7 +645,9 @@ class DeepseekSparseAttentionModule(nn.Module):
 
     def _configure_indexer(self) -> None:
         """Resolve this layer's Indexer role and KL coefficient before allocating parameters."""
-        loss_mode = getattr(self.config, "dsa_index_share_loss", "served")
+        loss_mode = _config_option(self.config, "index_share_loss")
+        if loss_mode is None:
+            loss_mode = "served"
         if loss_mode not in ("leader", "served"):
             raise ValueError("dsa_index_share_loss must be 'leader' or 'served'")
         leader, group_size = _resolve_index_share_group(self.config, self.layer_idx)
@@ -869,7 +887,17 @@ class DeepseekSparseAttentionModule(nn.Module):
                 index_head_dim=self.index_head_dim,
                 interleaved=self.index_rotary_interleaved,
             )
-        return index_query, index_key, merge_weight
+        if index_query is not None:
+            index_query = self.rotate_index(index_query)
+        return index_query, self.rotate_index(index_key), merge_weight
+
+    def rotate_index(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Apply the optional normalized FP32 Hadamard rotation after Indexer RoPE."""
+        if not getattr(self.config, "dsa_indexer_hadamard", False):
+            return tensor
+        with torch.autocast(device_type=tensor.device.type, enabled=False):
+            matrix = _hadamard(self.index_head_dim, tensor.device)
+            return (torch.nn.functional.linear(tensor.float(), matrix) * self.index_head_dim ** -0.5).to(tensor.dtype)
 
     def _apply_auxiliary_loss(
         self,
@@ -976,7 +1004,8 @@ class DeepseekSparseAttentionModule(nn.Module):
         if query_residual.shape[1] != owner_rows:
             raise ValueError("Indexer worker must receive exactly the owner's local query count")
         query = self.indexer.wq_b(query_residual).view(1, owner_rows, self.num_index_heads, self.index_head_dim)
-        return _apply_index_query_rope(query, embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved)
+        return self.rotate_index(_apply_index_query_rope(
+            query, embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved))
 
     def exchange_attention(self, inputs: SparseAttentionInputs) -> SparseAttentionInputs:
         """Return ready operands; local attention needs no sequence exchange."""
