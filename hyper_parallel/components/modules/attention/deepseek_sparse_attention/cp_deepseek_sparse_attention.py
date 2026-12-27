@@ -41,6 +41,7 @@ from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
     async_sequence_dispatch, launch_differentiable_sequence_dispatch,
 )
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
+from hyper_parallel.distributed.context_parallel.dsa_fold import DSAFoldPlan
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
 
 
@@ -79,6 +80,17 @@ def build_cp_sequence_metadata(
     if actual_seq_len is not None:
         packed["actual_seq_len"] = actual_seq_len
     queries, keys = resolve_packed_sequence_lengths(packed, total, total)
+    fold = packed.get("dsa_fold_plan")
+    if fold is not None:
+        if (not isinstance(fold, DSAFoldPlan) or len(fold.pairs) != cp_size or batch_size != 1
+                or fold.ends[-1] != total or (queries is not None and (
+                    tuple(queries) != fold.ends or tuple(keys) != fold.ends))):
+            raise ValueError("DSA fold plan disagrees with global packed boundaries or CP topology")
+        q_ends, k_ends, ranges = fold.prefixes(cp_rank)
+        return CPSparseAttentionSequenceMetadata(
+            k_ends[-1], *cumulative_length_tensors(q_ends, k_ends, device),
+            key_ranges=ranges, host_lengths=(q_ends, k_ends), aligned_documents=False,
+        )
     if queries is None:
         queries = keys = [(row + 1) * global_length for row in range(batch_size)]
     if len(queries) != len(keys):
@@ -415,6 +427,10 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         )
         advanced = (self.indexer_load_balance != "none"
                     or self.main_kv_comm != "all_gather" or self.index_k_comm != "all_gather")
+        if kwargs.get("dsa_fold_plan") is not None:
+            if advanced or kwargs.get("cp_batch_plan") is not None:
+                raise ValueError("Folded DSA uses AllGather without worker redistribution")
+            return metadata
         if not advanced and not self.cp_comm_overlap and kwargs.get("cp_batch_plan") is None:
             return metadata
         if not metadata.aligned_documents:

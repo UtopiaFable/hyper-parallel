@@ -1131,6 +1131,8 @@ class DeepseekSparseAttentionModule(nn.Module):
         **kwargs: Any,
     ) -> tuple[torch.Tensor, None] | tuple[torch.Tensor, None, IndexShareState]:
         """Run attention, returning state as a third value for configured sharing layers."""
+        if kwargs.get("dsa_fold_plan") is not None and self.kv_cp_size == 1:
+            raise ValueError("DSA folding requires a bound sequence group")
         use_dense = self.use_dense_attention()
         position_ids = self.prepare_position_ids(hidden_states, position_ids)
         metadata = self.preflight_attention(
