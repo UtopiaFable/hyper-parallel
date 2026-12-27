@@ -23,9 +23,8 @@ from torch import nn
 
 from hyper_parallel.components.modules import DeepseekSparseAttention
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
-    _indexer_roles,
+    DeepseekSparseAttentionModule, _indexer_roles,
 )
-from hyper_parallel.models.replacement import module_replacement
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.group_backward import (
     collect_indexer_terms, finish_indexer_group,
 )
@@ -95,11 +94,37 @@ class DSADecoderLayer(nn.Module):
         return self.mlp(self.post_attention_layernorm(hidden))
 
 
-@module_replacement
-def replace_dsa_decoder(*, module: nn.Module, module_fqn: str, context: Any) -> nn.Module:
-    """Adapt the decoder alongside the DeepseekSparseAttention module replacement."""
-    del module_fqn, context
-    return DSADecoderLayer(module)
+def finalize_dsa_decoder(model: nn.Module) -> None:
+    """Upgrade HF layer interfaces after attention replacement, without nested replacement rules."""
+    decoder = getattr(model, "model", model)
+    layers = getattr(decoder, "layers", None)
+    if not isinstance(layers, nn.ModuleList) or not layers:
+        return
+    config = decoder.config
+    roles = _indexer_roles(config, len(layers))
+    enabled = (roles and "shared" in roles) or any(getattr(config, flag, False) for flag in (
+        "dsa_layerwise_indexer_backward", "dsa_recompute_mlp", "dsa_freeze_backbone",
+    ))
+    if not enabled:
+        return
+    if not all(isinstance(layer.self_attn, DeepseekSparseAttentionModule) for layer in layers):
+        raise ValueError("Replace every V3.2 self_attn with DeepseekSparseAttention before enabling DSA training")
+    for index, layer in enumerate(layers):
+        if not isinstance(layer, DSADecoderLayer):
+            layers[index] = DSADecoderLayer(layer)
+    config.use_cache = False
+    if getattr(config, "dsa_freeze_backbone", False):
+        _freeze_backbone(model, layers)
+
+
+def _freeze_backbone(model, layers):
+    if any(not layer.self_attn.use_dense_attention() or layer.self_attn.freeze_dsa
+           or not layer.self_attn.dsa_loss_coeff for layer in layers):
+        raise ValueError("Frozen warm-up requires dense attention and a trainable Indexer with nonzero KL")
+    model.requires_grad_(False)
+    for layer in layers:
+        if layer.self_attn.indexer is not None:
+            layer.self_attn.indexer.requires_grad_(True)
 
 
 def prepare_dsa_model(model: nn.Module, *, freeze_backbone: bool = False, **options: Any) -> nn.Module:
@@ -117,15 +142,9 @@ def prepare_dsa_model(model: nn.Module, *, freeze_backbone: bool = False, **opti
         layer.self_attn = DeepseekSparseAttention(
             module=source.self_attn, module_fqn=f"model.layers.{index}.self_attn", **options,
         )
-        if freeze_backbone and (not layer.self_attn.use_dense_attention() or layer.self_attn.freeze_dsa
-                                or not layer.self_attn.dsa_loss_coeff):
-            raise ValueError("Frozen warm-up requires dense attention and a trainable Indexer with nonzero KL")
         layers.append(layer)
     decoder.layers = layers
     model.config.use_cache = False
-    if freeze_backbone:
-        model.requires_grad_(False)
-        for layer in layers:
-            if layer.self_attn.indexer is not None:
-                layer.self_attn.indexer.requires_grad_(True)
+    if freeze_backbone or getattr(model.config, "dsa_freeze_backbone", False):
+        _freeze_backbone(model, layers)
     return model

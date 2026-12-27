@@ -21,7 +21,12 @@ import unittest
 import torch
 from transformers import DeepseekV32Config, DeepseekV32ForCausalLM
 
-from hyper_parallel.models.deepseek_v32.adapter.decoder import prepare_dsa_model
+from hyper_parallel.components.modules import DeepseekSparseAttention
+from hyper_parallel.models.deepseek_v32.adapter.decoder import DSADecoderLayer, prepare_dsa_model
+from hyper_parallel.models.module_build import (
+    build_module_context, prepare_model_components, resolve_effective_model_spec,
+)
+from hyper_parallel.models.replacement import ModuleReplacementRequest
 from hyper_parallel.models.deepseek_v32.adapter.mtp import (
     DSAMultiTokenPrediction, forward_with_mtp, shifted_documents,
 )
@@ -44,6 +49,22 @@ def tiny_model(frequency: int = 2) -> DeepseekV32ForCausalLM:
 
 class TestPipeline(unittest.TestCase):
     """Verify endpoint pruning, group cuts and full checkpoint names."""
+
+    def test_recipe_leaf_replacement(self) -> None:
+        """The generic builder upgrades the decoder without a conflicting parent rule."""
+        config = tiny_model().config
+        model = DeepseekV32ForCausalLM(config)
+        request = ModuleReplacementRequest(("*.self_attn",), DeepseekSparseAttention)
+        setup = SimpleNamespace(module_replacement_requests=(request,))
+        context = build_module_context(setup, model_spec=resolve_effective_model_spec(config), config=config)
+        model, mapping = prepare_model_components(model, context)
+        self.assertTrue(mapping)
+        self.assertIsInstance(model.model.layers[0], DSADecoderLayer)
+        self.assertIsNone(model.model.layers[1].self_attn.indexer)
+        ids = torch.randint(0, 64, (1, 8))
+        loss = model(input_ids=ids, labels=ids, actual_seq_len=[4, 8]).loss
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
 
     def test_mtp_kv_gradient_and_boundaries(self) -> None:
         """A later MTP depth differentiates through the preceding depth's normalized bank."""

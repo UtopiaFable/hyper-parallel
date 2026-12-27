@@ -49,6 +49,8 @@ class ModelAdapterSpec:
         replacements: provider returning the family's module-replacement
             declarations (pointing at the generic high-performance
             ``modules`` entries — never re-implementing kernels).
+        finalize_components: Optional owner-level adaptation after leaf replacements.
+            Preserve all parameter names and identities for checkpoint conversion.
         attention: provider returning the family's attention contract
             (parameter names, mask/cache/forward adaptation).
         checkpoint: provider returning family-specific checkpoint
@@ -121,3 +123,4 @@ class ModelAdapterSpec:
     pipeline_parallel: Optional[Callable[..., Any]] = None
     microbatch_sum_metrics: tuple[str, ...] = ()
     stock_model_patches: Optional[Callable[[], None]] = None
+    finalize_components: Optional[Callable[[Any], None]] = None

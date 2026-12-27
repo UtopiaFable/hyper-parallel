@@ -18,6 +18,8 @@ from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.deepseek_v32.adapter.materialization import register_rotary_materialization
 from hyper_parallel.models.deepseek_v32.adapter.pipeline import get_pipeline_spec
+from hyper_parallel.models.deepseek_v32.adapter.decoder import finalize_dsa_decoder
+from hyper_parallel.models.deepseek_v32.adapter.conversion import module_replacement
 from hyper_parallel.models.deepseek_v32.adapter.policies.sharding import (
     build_parameter_sharding_rules,
 )
@@ -26,10 +28,6 @@ from hyper_parallel.models.registry import register_model_adapter
 
 def _load_replacements():
     """Return the family's replacement factories without importing NPU ops."""
-    from hyper_parallel.models.deepseek_v32.adapter.conversion import (  # pylint: disable=C0415
-        module_replacement,
-    )
-
     return module_replacement
 
 
@@ -45,6 +43,7 @@ def _dsa_fsdp_plan(model):
 DEEPSEEK_V32_ADAPTER_SPEC = ModelAdapterSpec(
     fsdp_plan=_dsa_fsdp_plan,
     pipeline_parallel=get_pipeline_spec,
+    finalize_components=finalize_dsa_decoder,
     architecture="DeepseekV32ForCausalLM",
     model_type="deepseek_v32",
     replacements=_load_replacements,

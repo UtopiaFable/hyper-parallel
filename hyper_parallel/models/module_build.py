@@ -303,6 +303,9 @@ def prepare_model_components(
             model, plan, weights_mapping=weights, context=preparation_context,
             capture_checkpoint_metadata=capture_checkpoint_metadata,
         )
+    finalize = getattr(spec, "finalize_components", None)
+    if finalize is not None:
+        finalize(model)
     model._hp_components_prepared = True  # pylint: disable=protected-access
     model._hp_family_weight_mapping = weights  # pylint: disable=protected-access
     return model, weights
