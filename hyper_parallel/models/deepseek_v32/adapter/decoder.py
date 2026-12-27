@@ -24,6 +24,10 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deeps
     IndexShareState, _indexer_roles,
 )
 from hyper_parallel.models.replacement import module_replacement
+from hyper_parallel.components.modules.attention.deepseek_sparse_attention.group_backward import (
+    collect_indexer_terms, finish_indexer_group,
+)
+from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
 
 
 class DSADecoderLayer(nn.Module):
@@ -38,28 +42,44 @@ class DSADecoderLayer(nn.Module):
         self.layer_idx = self.self_attn.layer_idx
         roles = _indexer_roles(config, config.num_hidden_layers)
         self.shared = bool(roles and roles[self.layer_idx] == "shared")
+        self.early_backward = bool(getattr(config, "dsa_layerwise_indexer_backward", False))
         self.publish = bool(roles and roles[self.layer_idx + 1:self.layer_idx + 2] == ("shared",))
 
     def forward(
-        self, hidden_states: torch.Tensor | tuple[torch.Tensor, IndexShareState],
+        self, hidden_states: torch.Tensor | tuple[torch.Tensor, IndexShareState] | tuple,
         attention_mask: torch.Tensor | None = None, position_ids: torch.Tensor | None = None,
         past_key_values: Any = None, use_cache: bool = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None, **kwargs: Any,
-    ) -> torch.Tensor | tuple[torch.Tensor, IndexShareState]:
+    ) -> torch.Tensor | tuple:
         """Pass state through the ordinary decoder loop without a module-global cache."""
         if past_key_values is not None or use_cache:
             raise ValueError("DSA training requires use_cache=False")
         if self.shared != isinstance(hidden_states, tuple):
             raise ValueError(f"Missing or unexpected IndexShare state at layer {self.layer_idx}")
-        hidden, previous = hidden_states if self.shared else (hidden_states, None)
-        result = self.self_attn(
-            hidden_states=self.input_layernorm(hidden), attention_mask=attention_mask,
-            position_ids=position_ids, position_embeddings=position_embeddings,
-            index_state=previous, **kwargs,
-        )
+        hidden, previous = hidden_states[:2] if self.shared else (hidden_states, None)
+        early = self.training and self.early_backward and torch.is_grad_enabled()
+        terms, params = None, ()
+        if early:
+            if get_recompute_state() is not None:
+                raise ValueError("Checkpoint the MLP or SFA separately when using early Indexer backward")
+            if self.shared:
+                terms, params = hidden_states[2:]
+            else:
+                terms = []
+                params = tuple(p for p in self.self_attn.indexer.parameters() if p.requires_grad)
+        with collect_indexer_terms(terms):
+            result = self.self_attn(
+                hidden_states=self.input_layernorm(hidden), attention_mask=attention_mask,
+                position_ids=position_ids, position_embeddings=position_embeddings,
+                index_state=previous, **kwargs,
+            )
         hidden = hidden + result[0]
+        if early and not self.publish:
+            hidden = finish_indexer_group(hidden, terms, params)
         hidden = hidden + self.mlp(self.post_attention_layernorm(hidden))
-        return (hidden, result[2]) if self.publish else hidden
+        if self.publish:
+            return (hidden, result[2], terms, params) if early else (hidden, result[2])
+        return hidden
 
 
 @module_replacement

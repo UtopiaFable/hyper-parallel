@@ -21,6 +21,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules import DeepseekSparseAttention
+from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.sequence import DSASequence, _IndexerSlice
 from hyper_parallel.models.deepseek_v32.adapter.decoder import DSADecoderLayer
 from tests.ut.components.modules.test_dsa_indexer_share import config
@@ -38,6 +39,27 @@ def decoder(config_obj, index):
 
 class TestDecoder(unittest.TestCase):
     """Exercise the actual per-layer return contract."""
+
+    def test_group_backward_respects_late_scale(self) -> None:
+        """A late Trainer multiplier reaches a shared Indexer once, including a short final group."""
+        for dense in (True, False):
+            for mode in ("served", "leader"):
+                cfg = config(dsa_indexer_types=["full", "shared", "full"], dsa_index_share_loss=mode,
+                             dsa_dense_warm_up=dense)
+                normal = nn.Sequential(*(decoder(cfg, i) for i in range(3)))
+                cfg.dsa_layerwise_indexer_backward = True
+                early = nn.Sequential(*(decoder(cfg, i) for i in range(3)))
+                early.load_state_dict(normal.state_dict())
+                x = torch.randn(1, 5, 16)
+                with self.subTest(mode=mode, dense=dense):
+                    for model in (normal, early):
+                        with aux_loss_scale_context():
+                            loss = model(x).square().mean()
+                            bind_aux_loss_scale(loss)
+                            (loss * 0.125).backward()
+                    torch.testing.assert_close([p.grad for p in normal.parameters()],
+                                               [p.grad for p in early.parameters()])
+                    self.assertTrue(early[0].early_backward)
 
     def test_tp_sequence_gradient_and_topology(self) -> None:
         """Replicated Indexer gradients must include rows owned by other TP ranks."""

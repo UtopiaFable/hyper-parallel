@@ -32,8 +32,17 @@ def _load_replacements():
     return module_replacement
 
 
+def _dsa_fsdp_plan(model):
+    """Keep student weights in the root unit until the group finishes its VJP."""
+    units = transformer_fsdp_plan(model)
+    if not getattr(model.config, "dsa_layerwise_indexer_backward", False):
+        return units
+    return [unit for unit in units if unit.role != "attention"
+            or getattr(model.get_submodule(unit.fqn), "indexer", None) is None]
+
+
 DEEPSEEK_V32_ADAPTER_SPEC = ModelAdapterSpec(
-    fsdp_plan=transformer_fsdp_plan,
+    fsdp_plan=_dsa_fsdp_plan,
     architecture="DeepseekV32ForCausalLM",
     model_type="deepseek_v32",
     replacements=_load_replacements,

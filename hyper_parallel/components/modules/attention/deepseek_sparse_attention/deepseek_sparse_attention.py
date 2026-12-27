@@ -30,7 +30,7 @@ from torch.utils._pytree import register_dataclass
 from hyper_parallel.components import ops
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.modules.attention.deepseek_sparse_attention.group_backward import attach_indexer_loss
 from hyper_parallel.components.ops import (
     deepseek_sparse_attention_absorbed, dsa_indexer_kl_dense, dsa_indexer_kl_packed,
     dsa_indexer_packed, multi_latent_attention_with_stats,
@@ -378,7 +378,7 @@ def _deepseek_v32_dense_attention(
             scale=module.scaling, loss_coeff=aux_loss_coefficient,
             student_lse=module.compute_student_lse if module.exclude_indexer_recompute else None,
         )
-        output = aux_loss_auto_scale(output, loss)
+        output = attach_indexer_loss(output, loss)
     return output
 
 
@@ -938,7 +938,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             topk_indices, maximum, total, q_rot_tnd, k_rot_tnd,
             actual_q_len, actual_kv_len, self.scaling, aux_loss_coefficient,
         )
-        return aux_loss_auto_scale(attn_output, aux_loss)
+        return attach_indexer_loss(attn_output, aux_loss)
 
     def use_dense_attention(self) -> bool:
         """Read the current training stage unless an explicit override pins it."""
