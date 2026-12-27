@@ -163,7 +163,8 @@ class PackedSequencePlanner:
 
 def reorder_packed_batch(batch: dict, planner: PackedSequencePlanner,
                          fields: tuple[str, ...] = ("input_ids", "labels", "shift_labels", "loss_mask",
-                                                    "position_ids", "inputs_embeds")) -> dict:
+                                                    "position_ids", "inputs_embeds", "token_valid_mask",
+                                                    "stream_loss_mask")) -> dict:
     """Reorder whole documents and aligned tensors before sharding or moving them to the accelerator."""
     lengths = planner.document_lengths(np.asarray(batch["actual_seq_len"]))
     order, _ = planner.plan(lengths)

@@ -84,7 +84,8 @@ class DSAFoldPlan:
                 torch.arange(end - start, device=ids.device)
                 for start, end in zip((0, *self.ends), self.ends)
             ]).unsqueeze(0)
-        for key in ("input_ids", "position_ids", "labels", "shift_labels", "loss_mask", "inputs_embeds"):
+        for key in ("input_ids", "position_ids", "labels", "shift_labels", "loss_mask", "inputs_embeds",
+                    "token_valid_mask", "stream_loss_mask"):
             if result.get(key) is not None:
                 result[key] = self.shard(result[key], rank, tp)
         result.update(dsa_fold_plan=self, actual_seq_len=self.ends)

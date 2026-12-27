@@ -22,10 +22,30 @@ import torch
 from hyper_parallel.data.distributed.dsa_packing import (
     DSAStepSource, PackedSequencePlanner, balance_step, reorder_packed_batch,
 )
+from hyper_parallel.data.parallel import DataLoaderParallelContext
+from hyper_parallel.models.deepseek_v32.adapter.batch import DSATextParallelBatch
 
 
 class TestPacking(unittest.TestCase):
     """Check aligned tokens, atomic microbatches and restart after prefetch."""
+
+    def test_get_batch(self) -> None:
+        """Training positions follow tokens even when an original row spans CP owners."""
+        ids = torch.arange(16).view(2, 8)
+        raw = {"input_ids": ids, "labels": ids + 1, "cu_seq_lens": torch.tensor([0, 3, 8, 16])}
+        runtime = DSATextParallelBatch(
+            topk=4, roles=["full", "shared"], source_type="online", mesh_context=None, device="cpu",
+            tokenizer=None, data_config={}, pp_shared_data=False,
+            dataloader_context=DataLoaderParallelContext(cp_rank=0, cp_world_size=2),
+        )
+        data, loss = runtime(iter([raw]))
+        self.assertEqual(data["input_ids"].tolist(), [[0, 1, 2, 3, 12, 13, 14, 15]])
+        self.assertEqual(data["position_ids"].tolist(), [[0, 1, 2, 0, 4, 5, 6, 7]])
+        torch.testing.assert_close(loss["labels"], data["input_ids"] + 1)
+        self.assertEqual(data["dsa_fold_plan"].ends, (3, 8, 16))
+        runtime.reset_position_ids = False
+        data, _ = runtime(iter([raw]))
+        self.assertEqual(data["position_ids"].tolist(), [[0, 1, 2, 3, 4, 5, 6, 7]])
 
     def test_documents(self) -> None:
         """Moving documents must preserve boundaries, labels and masked positions."""
