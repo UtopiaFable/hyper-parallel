@@ -50,8 +50,8 @@ def validate_sparse_attention_family(*, config: Any, module: nn.Module | None, c
         raise ValueError("kv_cp_size must equal the job cp_size")
     _validate_sparse_cp_options(member.arguments, member.axis_sizes["tp"])
     config = config if module is None else module.config
-    if member.axis_sizes["pp"] > 1:
-        raise ValueError("DeepSeek sparse attention does not support pipeline parallelism")
+    if member.axis_sizes["pp"] > 1 and getattr(config, "model_type", None) != "deepseek_v32":
+        raise ValueError("Pipeline DSA requires the V3.2 stage adapter")
     heads = getattr(module, "num_heads", getattr(config, "num_attention_heads", None))
     if heads % member.axis_sizes["tp"]:
         raise ValueError("Sparse-attention heads must be divisible by TP degree")
@@ -95,7 +95,9 @@ def sparse_attention_sharding(*, module: nn.Module, module_fqn: str, member: Any
     return ModuleShardingSpec(
         params=params, in_src={"hidden_states": dict(tokens)}, in_dst={"hidden_states": compute_input},
         out_src={"output": output}, out_dst={"output": dict(tokens)},
-        out_names=("output", "attention_weights"), is_boundary=True,
+        out_names=(("output", "attention_weights", "index_state")
+                   if getattr(module, "_index_share_leader", None) is not None
+                   else ("output", "attention_weights")), is_boundary=True,
     )
 
 
