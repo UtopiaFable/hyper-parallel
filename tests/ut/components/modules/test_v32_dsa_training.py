@@ -40,6 +40,22 @@ def decoder(config_obj, index):
 class TestDecoder(unittest.TestCase):
     """Exercise the actual per-layer return contract."""
 
+    def test_offload_at_group_tail(self) -> None:
+        """No module-global cache is shared across pending microbatches."""
+        cfg = config(dsa_indexer_share_topk_offload=True)
+        layers = [decoder(cfg, i).self_attn for i in range(3)]
+        x = torch.randn(1, 6, 16)
+        y, _, first = layers[0](x)
+        _, _, other = layers[0](x + 1)
+        expected = first.topk.clone()
+        y, _, first = layers[1](y, index_state=first)
+        y, _, first = layers[2](y, index_state=first)
+        self.assertIsNone(first.selection.resident)
+        self.assertIsNotNone(other.selection.resident)
+        torch.testing.assert_close(first.topk, expected)
+        y.square().mean().backward()
+        self.assertIsNotNone(layers[0].indexer.wq_b.weight.grad)
+
     def test_group_backward_respects_late_scale(self) -> None:
         """A late Trainer multiplier reaches a shared Indexer once, including a short final group."""
         for dense in (True, False):

@@ -36,6 +36,7 @@ from hyper_parallel.components.ops import (
     dsa_indexer_packed, multi_latent_attention_with_stats,
 )
 from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
+from hyper_parallel.components.ops.impl.dsa.topk_cache import TopKCache, share_topk
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanConfig
 from hyper_parallel.distributed.module_binding import ParallelBinding
@@ -175,8 +176,6 @@ def _resolve_index_share_group(config: Any, layer_idx: int | None) -> tuple[int 
         return None, 1
     if not isinstance(layer_idx, int) or isinstance(layer_idx, bool) or not 0 <= layer_idx < count:
         raise ValueError("Indexer sharing requires a zero-based global layer_idx within num_hidden_layers")
-    if getattr(config, "dsa_index_share_topk_offload", False):
-        raise ValueError("Indexer sharing does not yet support Top-K offload")
     leader = next(layer for layer in range(layer_idx, -1, -1) if roles[layer] == "full")
     end = next((layer for layer in range(layer_idx + 1, count) if roles[layer] == "full"), count)
     return leader, end - leader
@@ -187,11 +186,16 @@ class IndexShareState:
     """Selection and optional differentiable student projections of a Full layer."""
 
     leader: int
-    topk: torch.Tensor | None
+    selection: torch.Tensor | TopKCache | None
     projections: tuple[torch.Tensor, ...]
     query_shape: tuple[int, int]
     index_topk: int
     device: torch.device
+
+    @property
+    def topk(self) -> torch.Tensor | None:
+        """Restore IDs only when the current layer needs them."""
+        return self.selection.get() if isinstance(self.selection, TopKCache) else self.selection
 
     def validate(
         self, leader: int, query: torch.Tensor,
@@ -645,7 +649,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim", "qk_head_dim", "index_head_dim",
             "num_index_heads", "index_topk", "scaling", "rotary_interleaved", "index_rotary_interleaved",
             "dsa_loss_coeff", "aux_loss_coefficient", "freeze_dsa", "dsa_dense_warm_up",
-            "_index_share_leader", "_retain_indexer_projections",
+            "_index_share_leader", "_retain_indexer_projections", "_offload_topk", "_share_end",
             "_q_latent_output_size", "_kv_latent_output_size", "_tp_size", "_tp_group",
         )
         for name in fields:
@@ -663,6 +667,10 @@ class DeepseekSparseAttentionModule(nn.Module):
             raise ValueError("dsa_index_share_loss must be 'leader' or 'served'")
         leader, group_size = _resolve_index_share_group(self.config, self.layer_idx)
         self._index_share_leader = leader
+        self._offload_topk = bool(_config_option(self.config, "index_share_topk_offload"))
+        self._share_end = leader + group_size - 1 if leader is not None else None
+        if self._offload_topk and leader is not None and self.exclude_indexer_recompute:
+            raise ValueError("Top-K offload and exclusion cannot retain separate copies of the same IDs")
         self._retain_indexer_projections = leader is not None and loss_mode == "served"
         self.aux_loss_coefficient = self.dsa_loss_coeff
         if self._retain_indexer_projections:
@@ -1079,8 +1087,10 @@ class DeepseekSparseAttentionModule(nn.Module):
         state = None
         if leader is not None:
             query = inputs.attention_states[0]
+            if topk is not None:
+                topk = topk.detach()
             state = IndexShareState(
-                leader, None if topk is None else topk.detach(),
+                leader, TopKCache(topk) if self._offload_topk and topk is not None else topk,
                 projections if self._retain_indexer_projections else (),
                 tuple(query.shape[:2]), self.index_topk, query.device,
             )
@@ -1167,11 +1177,15 @@ class DeepseekSparseAttentionModule(nn.Module):
             inputs = self.dsa_sequence.exchange(self, hidden_states, position_embeddings, actual_seq_len, kwargs, use_dense)
             coefficient /= self._tp_size
         index_states, topk, state = self._select_indices(inputs, index_state)
-        output = self.run_attention(
-            index_states, inputs.attention_states, inputs.metadata.sequence_lengths,
-            use_dense=inputs.use_dense, topk=topk, aux_loss_coefficient=coefficient,
-            host_lengths=inputs.metadata.host_lengths,
-        )
+        cache = state.selection if state is not None and isinstance(state.selection, TopKCache) else None
+        with share_topk(cache):
+            output = self.run_attention(
+                index_states, inputs.attention_states, inputs.metadata.sequence_lengths,
+                use_dense=inputs.use_dense, topk=topk, aux_loss_coefficient=coefficient,
+                host_lengths=inputs.metadata.host_lengths,
+            )
+        if cache is not None and self.layer_idx == self._share_end:
+            cache.evict()
         output = self.project_output(output)
         if state is not None:
             return output, None, state

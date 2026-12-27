@@ -23,6 +23,8 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+from .topk_cache import current_cache
+
 
 def _has_positional_sinks(grad_op: Any) -> bool:
     """Check the extension ABI before passing scale in the ninth positional slot."""
@@ -167,7 +169,10 @@ class _SparseAttention(torch.autograd.Function):
         )
         optional_inputs = (query_rope, key_rope, qlen, klen)
         ctx.optional_input_mask = tuple(tensor is not None for tensor in optional_inputs)
-        saved_inputs = [query, key, indices]
+        ctx.topk_cache = current_cache(indices)
+        saved_inputs = [query, key]
+        if ctx.topk_cache is None:
+            saved_inputs.append(indices)
         saved_inputs.extend(tensor for tensor in optional_inputs if tensor is not None)
         ctx.save_for_backward(*saved_inputs, *outputs)
         ctx.scale, ctx.layout, ctx.grad_op = scale, layout, grad_op
@@ -184,7 +189,8 @@ class _SparseAttention(torch.autograd.Function):
         """Compute gradients for differentiable sparse-attention inputs."""
         del gradmax, gradsum
         saved = iter(ctx.saved_tensors)
-        query, key, indices = (next(saved) for _ in range(3))
+        query, key = next(saved), next(saved)
+        indices = next(saved) if ctx.topk_cache is None else ctx.topk_cache.get()
         optional_inputs = tuple(next(saved) if present else None for present in ctx.optional_input_mask)
         query_rope, key_rope, qlen, klen = optional_inputs
         output, maximum, total = (next(saved) for _ in range(3))
