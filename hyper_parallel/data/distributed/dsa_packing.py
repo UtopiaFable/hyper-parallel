@@ -18,6 +18,8 @@ The cost vector multiplies calls, dense pairs / 1e9, sparse pairs / 1e6,
 physical K / 262144, and active document K / 262144, respectively. It is
 provided by the caller. Adapted from the MindFormers packed sequence planner.
 """
+from __future__ import annotations
+
 from collections import OrderedDict
 from threading import Lock
 from typing import Any, Callable, Iterator, Sequence, Tuple
@@ -38,7 +40,8 @@ class PackedSequencePlanner:
     """
 
     def __init__(self, shards: int, topk: int, coefficients: Sequence[float],
-                 trials: int = 32, reorder: bool = True):
+                 trials: int = 32, reorder: bool = True) -> None:
+        """Validate cost coefficients and initialize a per-worker planning cache."""
         if shards < 1 or topk < 1 or trials < 0:
             raise ValueError("Packed sequence shards/topk must be positive and trials nonnegative.")
         self.coefficients = np.asarray(coefficients, dtype=np.float64)
@@ -217,7 +220,8 @@ class DSAStepSource:
     """
 
     def __init__(self, dataset: Any, provider: Callable, rank: int, load: Callable,
-                 balanceable: Callable | None = None):
+                 balanceable: Callable | None = None) -> None:
+        """Track issued and committed steps independently."""
         self.dataset = dataset
         self.provider = provider
         self.rank = rank
@@ -226,19 +230,23 @@ class DSAStepSource:
         self.committed = 0
         self.issued = 0
 
+    def _select(self, rows, step):
+        if not 0 <= self.rank < len(rows) or not rows[0] or any(len(r) != len(rows[0]) for r in rows):
+            raise ValueError("Invalid rank-major DSA step")
+        batches = [tuple(micro) for row in rows for micro in row]
+        if any(not group for group in batches):
+            raise ValueError("Empty DSA microbatch")
+        if len(set(map(len, batches))) != 1 or (self.balanceable is not None and not self.balanceable(step)):
+            return rows[self.rank]
+        loads = np.asarray([self.load(group) for group in batches]).reshape(len(rows), -1)
+        return [batches[i] for i in balance_step(loads)[self.rank]]
+
     def __iter__(self) -> Iterator[list]:
+        """Read the next complete step from the committed boundary."""
         step = self.committed
         self.issued = step
         while (rows := self.provider(step)) is not None:
-            if not 0 <= self.rank < len(rows) or not rows[0] or any(len(r) != len(rows[0]) for r in rows):
-                raise ValueError("Invalid rank-major DSA step")
-            batches = [tuple(micro) for row in rows for micro in row]
-            if any(not group for group in batches):
-                raise ValueError("Empty DSA microbatch")
-            local = rows[self.rank]
-            if len(set(map(len, batches))) == 1 and (self.balanceable is None or self.balanceable(step)):
-                loads = np.asarray([self.load(group) for group in batches]).reshape(len(rows), -1)
-                local = [batches[i] for i in balance_step(loads)[self.rank]]
+            local = self._select(rows, step)
             step += 1
             self.issued = step
             yield [[self.dataset[i] for i in group] for group in local]
@@ -256,6 +264,6 @@ class DSAStepSource:
     def load_state_dict(self, state: dict) -> None:
         """Rewind speculative reads before creating a fresh iterator."""
         step = state["step_id"]
-        if type(step) is not int or step < 0:
+        if not isinstance(step, int) or isinstance(step, bool) or step < 0:
             raise ValueError("Invalid DSA step cursor")
         self.committed = self.issued = step

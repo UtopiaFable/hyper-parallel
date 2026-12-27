@@ -19,7 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import math
-from numbers import Real
+
+
 OPERATORS = ('indexer', 'sfa', 'indexer_loss', 'sfa_grad')
 # Public keys state the coefficient units; internal features are runtime counts.
 COEFFICIENT_FEATURES = {
@@ -42,26 +43,19 @@ class PairingCost:
     operators: tuple = ()
 
 
-def parse_pairing_cost(value: dict | PairingCost) -> PairingCost:
-    """Validate explicit per-operator feature coefficients, without a format selector."""
-    if isinstance(value, PairingCost):
-        if (not isinstance(value.operators, tuple) or len(value.operators) != len(OPERATORS)
-                or isinstance(value.core_count, bool) or not isinstance(value.core_count, int)
-                or value.core_count < 1):
-            raise ValueError('PairingCost requires four operators and a positive core_count.')
-        for terms in value.operators:
-            if (not isinstance(terms, tuple)
-                    or any(not isinstance(term, tuple) or len(term) != 2 for term in terms)):
-                raise ValueError('PairingCost operator terms must be immutable feature/coefficient pairs.')
-            names = [name for name, _ in terms]
-            if (any(name not in COEFFICIENT_FEATURES.values() for name in names)
-                    or len(set(names)) != len(names)
-                    or any(isinstance(x, bool) or not isinstance(x, Real)
-                           or not math.isfinite(x) or x < 0 for _, x in terms)):
-                raise ValueError('PairingCost contains invalid features or coefficients.')
-        if not any(x for terms in value.operators for _, x in terms):
-            raise ValueError('At least one operator cost must be positive.')
-        return value
+def _terms(terms: dict, has_core_count: bool) -> tuple:
+    if not isinstance(terms, dict) or set(terms) - set(COEFFICIENT_FEATURES):
+        raise ValueError("Unknown DSA operator cost feature")
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0
+           for x in terms.values()):
+        raise ValueError("Operator coefficients must be finite and nonnegative")
+    if terms.get("per_max_core_pair_ms") and not has_core_count:
+        raise ValueError("per_max_core_pair_ms requires the calibrated core_count")
+    return tuple(sorted((COEFFICIENT_FEATURES[k], float(v)) for k, v in terms.items() if v))
+
+
+def parse_pairing_cost(value: dict) -> PairingCost:
+    """Validate cost coefficients once, before creating an immutable plan."""
     if not isinstance(value, dict):
         raise ValueError('dsa_dynamic_pairing_cost must be an operator coefficient mapping.')
     if set(value) - {'core_count', 'operators'}:
@@ -72,21 +66,10 @@ def parse_pairing_cost(value: dict | PairingCost) -> PairingCost:
     operators = value.get('operators')
     if not isinstance(operators, dict) or set(operators) != set(OPERATORS):
         raise ValueError(f'operators must contain exactly {OPERATORS}.')
-    frozen = []
-    for name in OPERATORS:
-        terms = operators[name]
-        if not isinstance(terms, dict) or set(terms) - set(COEFFICIENT_FEATURES):
-            raise ValueError(f'Unknown cost feature for {name}.')
-        if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0
-               for x in terms.values()):
-            raise ValueError('Operator coefficients must be finite and nonnegative.')
-        if terms.get('per_max_core_pair_ms') and 'core_count' not in value:
-            raise ValueError('per_max_core_pair_ms requires the calibrated core_count.')
-        frozen.append(tuple(sorted((COEFFICIENT_FEATURES[name], float(coefficient))
-                                   for name, coefficient in terms.items() if coefficient)))
+    frozen = tuple(_terms(operators[name], "core_count" in value) for name in OPERATORS)
     if not any(coefficient for terms in frozen for _, coefficient in terms):
         raise ValueError('At least one operator cost must be positive.')
-    return PairingCost(core_count=cores, operators=tuple(frozen))
+    return PairingCost(core_count=cores, operators=frozen)
 
 
 def _sparse_prefix(position, topk):
@@ -96,7 +79,6 @@ def _sparse_prefix(position, topk):
 
 def _block_features(ends, start, stop, topk, cost, compact_kv=False, documents=None):
     """Compute exact document-local work and an optional SFA core-load proxy."""
-    cost = parse_pairing_cost(cost)
     dense = sparse = active = 0
     fragments = []
     if documents is None:
@@ -134,15 +116,18 @@ def _block_features(ends, start, stop, topk, cost, compact_kv=False, documents=N
     return features, (dense, sparse, active)
 
 
-def _chunk_costs(ends, world, topk, cost, weights=(1.0, 1.0, 1.0, 1.0), compact_kv=False):
-    """Return additive scores for all natural chunks, for either model structure."""
-    cost = parse_pairing_cost(cost)
+def _validate_ends(ends, world):
     ends = tuple(ends)
     if (isinstance(world, bool) or not isinstance(world, int) or world < 1 or not ends
             or any(isinstance(x, bool) or not isinstance(x, int) for x in ends)
             or ends[-1] <= 0 or ends[-1] % (2 * world)
             or any(a > b for a, b in zip((0,) + ends[:-1], ends))):
         raise ValueError('Pairing needs monotonic integer document ends and T divisible by 2*shards.')
+
+
+def _chunk_costs(ends, world, topk, cost, weights=(1.0, 1.0, 1.0, 1.0), compact_kv=False):
+    """Return additive scores for all natural chunks, for either model structure."""
+    _validate_ends(ends, world)
     if isinstance(topk, bool) or not isinstance(topk, int) or topk < 1:
         raise ValueError('Pairing topk must be a positive integer.')
     if len(weights) != 4 or any(not math.isfinite(x) or x < 0 for x in weights) or not any(weights):
@@ -178,6 +163,11 @@ def _paired_owners(ends, world, topk, cost, weights, compact_kv):
     pairs = [tuple(sorted((order[index], order[-1-index]))) for index in range(world)]
     if max(scores[a] + scores[b] for a, b in pairs) >= max(scores[a] + scores[b] for a, b in original_ids):
         return original
+    return _match_owners(chunks, original, pairs)
+
+
+def _match_owners(chunks, original, pairs):
+    world = len(original)
     # Degree-two owner matching preserves at least one original chunk per rank
     # without restricting the optimal pairs.
     owner = {chunk: rank for rank, pair in enumerate(original) for chunk in pair}

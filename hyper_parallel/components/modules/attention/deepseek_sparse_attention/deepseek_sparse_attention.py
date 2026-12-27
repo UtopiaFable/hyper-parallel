@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import KW_ONLY, dataclass, replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 from typing import Any
@@ -35,81 +35,15 @@ from hyper_parallel.components.ops import (
     deepseek_sparse_attention_absorbed, dsa_indexer_kl_dense, dsa_indexer_kl_packed,
     dsa_indexer_packed, multi_latent_attention_with_stats,
 )
-from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
 from hyper_parallel.components.ops.impl.dsa.topk_cache import TopKCache, share_topk
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanConfig
 from hyper_parallel.distributed.module_binding import ParallelBinding
-from .sequence import DSASequence
+from .sequence import DSASequence, SparseAttentionInputs, SparseAttentionSequenceMetadata, cumulative_length_tensors
 
 
-def cumulative_length_tensors(query_ends: tuple[int, ...], key_ends: tuple[int, ...],
-                              device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reuse immutable TND endpoints on their creating stream.
-
-    Args:
-        query_ends: Cumulative query endpoints without a leading zero.
-        key_ends: Matching cumulative key endpoints without a leading zero.
-        device: Consumer device; tensors are never copied back to CPU.
-    """
-    stream = None if device.type == "cpu" else torch.get_device_module(device).current_stream(device)
-    return _cumulative_length_tensors(query_ends, key_ends, device, stream)
-
-
-@lru_cache(maxsize=128)
-@torch.inference_mode(False)
-def _cumulative_length_tensors(query_ends, key_ends, device, stream):
-    """Keep lengths independent of activations and safe for checkpoint replay."""
-    # The stream is part of the cache key so a hit cannot race another stream initializing these tensors.
-    del stream
-    return (torch.tensor(query_ends, device=device, dtype=torch.int32),
-            torch.tensor(key_ends, device=device, dtype=torch.int32))
-
-
-@dataclass(frozen=True)
-class SparseAttentionSequenceMetadata:
-    """Kernel endpoints and the consumed KV prefix for one invocation."""
-
-    kv_prefix_length: int
-    query_ends: torch.Tensor
-    key_ends: torch.Tensor
-    _: KW_ONLY = KW_ONLY
-    host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None
-
-    @property
-    def sequence_lengths(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return cumulative int32 Q/K endpoints for the existing CANN kernels."""
-        return self.query_ends, self.key_ends
-
-    @classmethod
-    def build(
-        cls, *, batch_size: int, local_seq_len: int, device: torch.device,
-        actual_seq_len: torch.Tensor | Sequence[int] | None = None,
-        kwargs: Mapping[str, Any] | None = None,
-    ) -> SparseAttentionSequenceMetadata:
-        """Resolve local cumulative endpoints through the shared packed parser.
-
-        Args:
-            batch_size: Number of batch-major rows.
-            local_seq_len: Token count per row.
-            device: Kernel metadata device.
-            actual_seq_len: Cumulative packed endpoints without leading zero.
-            kwargs: Supported packed aliases, including packed_seq_params.
-        """
-        total = batch_size * local_seq_len
-        packed = dict(kwargs or {})
-        if actual_seq_len is not None:
-            packed["actual_seq_len"] = actual_seq_len
-        queries, keys = resolve_packed_sequence_lengths(packed, total, total)
-        if queries is None:
-            queries = keys = [(row + 1) * local_seq_len for row in range(batch_size)]
-        if len(queries) != len(keys):
-            raise ValueError("Sparse attention requires the same number of packed Q and KV documents")
-        return cls(
-            local_seq_len,
-            *cumulative_length_tensors(tuple(queries), tuple(keys), device),
-            host_lengths=(tuple(queries), tuple(keys)),
-        )
+__all__ = ["DeepseekSparseAttentionModule", "IndexShareState", "SparseAttentionInputs",
+           "SparseAttentionSequenceMetadata", "cumulative_length_tensors"]
 
 
 @lru_cache(maxsize=16)
@@ -132,18 +66,22 @@ def _config_option(config: Any, name: str) -> Any:
     return getattr(config, name, None) if override is None else override
 
 
+def _valid_interval(value: Any, minimum: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
 def _periodic_roles(config: Any, count: int) -> tuple[str, ...] | None:
     """Build a periodic role list when frequency or offset is supplied."""
     frequency = _config_option(config, "index_topk_freq")
     offset = _config_option(config, "index_skip_topk_offset")
     if frequency is None and offset is None:
         return None
-    if frequency is None:
-        frequency = 1 if getattr(config, "dsa_indexer_skip_topk_offset", None) is not None else 4
+    default_frequency = 1 if getattr(config, "dsa_indexer_skip_topk_offset", None) is not None else 4
+    frequency = default_frequency if frequency is None else frequency
     offset = 0 if offset is None else offset
     if (
-        not isinstance(frequency, int) or isinstance(frequency, bool) or frequency < 1
-        or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0
+        not _valid_interval(frequency, 1)
+        or not _valid_interval(offset, 0)
     ):
         raise ValueError("DSA index frequency must be a positive integer and offset a nonnegative integer")
     if not count and frequency > 1:
@@ -332,19 +270,6 @@ def prepare_indexer_teacher(
         Detached Q, K, Q-rope, K-rope, maximum and sum for the existing KL kernel.
     """
     return tuple(tensor.detach() for tensor in (query, key, query_rope, key_rope, maximum, total))
-
-
-@dataclass(frozen=True)
-class SparseAttentionInputs:
-    """Invocation-local operands and the resolved dense/sparse training stage."""
-
-    index_states: tuple[torch.Tensor | None, ...]
-    attention_states: tuple[torch.Tensor, ...]
-    metadata: SparseAttentionSequenceMetadata
-    use_dense: bool
-    query_residual: torch.Tensor | None = None
-    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None
-    selected: torch.Tensor | None = None
 
 
 def _deepseek_v32_dense_attention(
@@ -938,7 +863,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             return tensor
         with torch.autocast(device_type=tensor.device.type, enabled=False):
             matrix = _hadamard(self.index_head_dim, tensor.device)
-            return (torch.nn.functional.linear(tensor.float(), matrix) * self.index_head_dim ** -0.5).to(tensor.dtype)
+            return (tensor.float() @ matrix.T * self.index_head_dim ** -0.5).to(tensor.dtype)
 
     def _apply_auxiliary_loss(
         self,
@@ -1169,23 +1094,13 @@ class DeepseekSparseAttentionModule(nn.Module):
         """Run the output Linear before the shared TP boundary."""
         return self.o_proj(output)
 
-    def forward(
-        self, hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        attention_mask: torch.Tensor | None = None, past_key_values: Any | None = None,
-        position_ids: torch.Tensor | None = None,
-        actual_seq_len: torch.Tensor | Sequence[int] | None = None,
-        index_state: IndexShareState | None = None,
-        mtp_share_kv: bool = False,
-        **kwargs: Any,
-    ) -> tuple[torch.Tensor, None] | tuple[torch.Tensor, None, IndexShareState]:
-        """Run attention, returning state as a third value for configured sharing layers."""
+    def _prepare_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values,
+                         position_ids, actual_seq_len, index_state, mtp_share_kv, kwargs):
         if kwargs.get("dsa_fold_plan") is not None and self.kv_cp_size == 1 and self.dsa_sequence is None:
             raise ValueError("DSA folding requires a bound sequence group")
         use_dense = self.use_dense_attention()
         position_ids = self.prepare_position_ids(hidden_states, position_ids)
         position_embeddings = self.prepare_positions(hidden_states, position_embeddings)
-        coefficient = self.aux_loss_coefficient if self.training and not self.freeze_dsa else 0.0
         cached = index_state.mtp_kv if mtp_share_kv and self.indexer is None and index_state is not None else None
         if self.dsa_sequence is None:
             metadata = self.preflight_attention(
@@ -1202,6 +1117,23 @@ class DeepseekSparseAttentionModule(nn.Module):
             self._validate_forward_inputs(hidden_states, attention_mask, past_key_values, position_ids, kwargs)
             inputs = self.dsa_sequence.exchange(
                 self, hidden_states, position_embeddings, actual_seq_len, kwargs, use_dense, cached)
+        return inputs
+
+    def forward(
+        self, hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attention_mask: torch.Tensor | None = None, past_key_values: Any | None = None,
+        position_ids: torch.Tensor | None = None,
+        actual_seq_len: torch.Tensor | Sequence[int] | None = None,
+        index_state: IndexShareState | None = None,
+        mtp_share_kv: bool = False,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, None] | tuple[torch.Tensor, None, IndexShareState]:
+        """Run attention, returning state as a third value for configured sharing layers."""
+        inputs = self._prepare_forward(hidden_states, position_embeddings, attention_mask, past_key_values,
+                                       position_ids, actual_seq_len, index_state, mtp_share_kv, kwargs)
+        coefficient = self.aux_loss_coefficient if self.training and not self.freeze_dsa else 0.0
+        if self.dsa_sequence is not None:
             coefficient /= self._tp_size
         index_states, topk, state = self._select_indices(inputs, index_state)
         if mtp_share_kv and state is not None and self.indexer is not None:

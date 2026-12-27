@@ -14,6 +14,8 @@
 # ============================================================================
 """Decoder adapter carrying IndexShare state explicitly inside a group."""
 
+from __future__ import annotations
+
 from typing import Any
 
 import torch
@@ -21,7 +23,7 @@ from torch import nn
 
 from hyper_parallel.components.modules import DeepseekSparseAttention
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
-    IndexShareState, _indexer_roles,
+    _indexer_roles,
 )
 from hyper_parallel.models.replacement import module_replacement
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.group_backward import (
@@ -33,7 +35,8 @@ from hyper_parallel.core.activation_memory.recompute_state import get_recompute_
 class DSADecoderLayer(nn.Module):
     """Keep HF parameter names and restrict the lifetime of each selection to its group."""
 
-    def __init__(self, module: nn.Module):
+    def __init__(self, module: nn.Module) -> None:
+        """Adopt the existing modules without changing parameter names."""
         super().__init__()
         for name, child in module.named_children():
             self.add_module(name, child)
@@ -46,7 +49,7 @@ class DSADecoderLayer(nn.Module):
         self.publish = bool(roles and roles[self.layer_idx + 1:self.layer_idx + 2] == ("shared",))
 
     def forward(
-        self, hidden_states: torch.Tensor | tuple[torch.Tensor, IndexShareState] | tuple,
+        self, hidden_states: torch.Tensor | tuple,
         attention_mask: torch.Tensor | None = None, position_ids: torch.Tensor | None = None,
         past_key_values: Any = None, use_cache: bool = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None, **kwargs: Any,
@@ -57,7 +60,7 @@ class DSADecoderLayer(nn.Module):
         if self.shared != isinstance(hidden_states, tuple):
             raise ValueError(f"Missing or unexpected IndexShare state at layer {self.layer_idx}")
         hidden, previous = hidden_states[:2] if self.shared else (hidden_states, None)
-        early = self.training and self.early_backward and torch.is_grad_enabled()
+        early = all((self.training, self.early_backward, torch.is_grad_enabled()))
         terms, params = None, ()
         if early:
             if get_recompute_state() is not None:

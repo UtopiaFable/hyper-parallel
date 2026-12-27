@@ -14,6 +14,8 @@
 # ============================================================================
 """Compute an Indexer group's VJP while its student activations are live."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Iterator
@@ -50,6 +52,7 @@ class _ParameterVJP(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, value: torch.Tensor, gradients: tuple, *parameters: torch.Tensor) -> torch.Tensor:
+        del parameters
         ctx.save_for_backward(*gradients)
         return value
 

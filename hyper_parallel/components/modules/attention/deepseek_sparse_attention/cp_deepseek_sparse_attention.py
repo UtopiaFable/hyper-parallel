@@ -16,17 +16,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import KW_ONLY, dataclass, replace
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
 
-from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
 from hyper_parallel.components.ops import dsa_indexer_packed
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
     DeepseekSparseAttentionModule,
-    SparseAttentionInputs, SparseAttentionSequenceMetadata, cumulative_length_tensors, _apply_index_query_rope,
+    _apply_index_query_rope,
 )
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention_family import (
     sparse_attention_parallel_spec, validate_sparse_attention_layout,
@@ -34,122 +33,18 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deeps
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.distributed.context_parallel.batch_plan import (
-    CPBatchPlan, CPBatchPlanConfig, PackedDocumentPlan, packed_document_plan, prepare_cp_batch,
+    CPBatchPlan, CPBatchPlanConfig, prepare_cp_batch,
 )
 from hyper_parallel.distributed.context_parallel.indexer_balance import launch_indexer_inputs
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
     async_sequence_dispatch, launch_differentiable_sequence_dispatch,
 )
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
-from hyper_parallel.distributed.context_parallel.dsa_fold import DSAFoldPlan
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
-
-
-@dataclass(frozen=True)
-class CPSparseAttentionSequenceMetadata(SparseAttentionSequenceMetadata):
-    """CP kernel segments and optional ranges into the flattened global key bank."""
-
-    key_ranges: tuple[tuple[int, int], ...] = ()
-    _: KW_ONLY = KW_ONLY
-    document_plan: PackedDocumentPlan | None = None
-    aligned_documents: bool = True
-    batch_plan: CPBatchPlan | None = None
-
-
-def build_cp_sequence_metadata(
-    *, batch_size: int, local_seq_len: int, device: torch.device, cp_size: int, cp_rank: int,
-    actual_seq_len: torch.Tensor | Sequence[int] | None = None, kwargs: Mapping[str, Any] | None = None,
-) -> CPSparseAttentionSequenceMetadata:
-    """Project each rank's non-empty query fragments and causal KV prefixes.
-
-    Args:
-        batch_size: Number of batch-major rows.
-        local_seq_len: Equal contiguous token count per row and CP rank.
-        device: Kernel metadata device.
-        cp_size: Context-parallel degree.
-        cp_rank: Rank within the borrowed CP group.
-        actual_seq_len: Global cumulative packed endpoints without leading zero.
-        kwargs: Supported packed aliases, including packed_seq_params.
-
-    Returns:
-        This rank's cumulative Q/K endpoints and the consumed key-bank ranges.
-    """
-    global_length = local_seq_len * cp_size
-    total = batch_size * global_length
-    packed = dict(kwargs or {})
-    if actual_seq_len is not None:
-        packed["actual_seq_len"] = actual_seq_len
-    queries, keys = resolve_packed_sequence_lengths(packed, total, total)
-    fold = packed.get("dsa_fold_plan")
-    if fold is not None:
-        if (not isinstance(fold, DSAFoldPlan) or len(fold.pairs) != cp_size or batch_size != 1
-                or fold.ends[-1] != total or (queries is not None and (
-                    tuple(queries) != fold.ends or tuple(keys) != fold.ends))):
-            raise ValueError("DSA fold plan disagrees with global packed boundaries or CP topology")
-        q_ends, k_ends, ranges = fold.prefixes(cp_rank)
-        return CPSparseAttentionSequenceMetadata(
-            k_ends[-1], *cumulative_length_tensors(q_ends, k_ends, device),
-            key_ranges=ranges, host_lengths=(q_ends, k_ends), aligned_documents=False,
-        )
-    if queries is None:
-        queries = keys = [(row + 1) * global_length for row in range(batch_size)]
-    if len(queries) != len(keys):
-        raise ValueError("Sparse attention requires the same number of packed Q and KV documents")
-    if cp_size > 1 and queries != keys:
-        raise ValueError("Sparse attention CP requires matching packed Q and KV document boundaries")
-    plan = packed_document_plan(tuple(queries), tuple(keys), batch_size, local_seq_len, cp_size, cp_rank)
-    return CPSparseAttentionSequenceMetadata(
-        plan.key_ends[-1] if plan.key_ranges else (cp_rank + 1) * local_seq_len,
-        *cumulative_length_tensors(plan.query_ends, plan.key_ends, device),
-        key_ranges=plan.key_ranges, document_plan=plan, host_lengths=(plan.query_ends, plan.key_ends),
-        aligned_documents=queries == keys,
-    )
-
-
-def _pack_key_prefixes(tensor: torch.Tensor, ranges: tuple) -> torch.Tensor:
-    """Pack active prefixes without copying the common single-range case."""
-    flat = tensor.flatten(0, 1)
-    parts = [flat[begin:end] for begin, end in ranges]
-    return (parts[0] if len(parts) == 1 else torch.cat(parts)).unsqueeze(0)
-
-
-def _gather_key_banks(
-    context: CPContext, overlap: bool,
-    index_states: tuple[torch.Tensor, ...], attention_states: tuple[torch.Tensor, ...],
-    metadata: CPSparseAttentionSequenceMetadata,
-) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-    """Gather each layer's KV and only a Full layer's Indexer key bank.
-
-    Shared layers consume their leader's already-gathered Indexer states and
-    local-query Top-K. Their own main-attention KV must still be exchanged.
-    Every rank follows the same construction-time role and collective order.
-    """
-    query, latent_kv, query_rope, key_rope = attention_states
-    tensors = (index_states[1], latent_kv, key_rope) if index_states else (latent_kv, key_rope)
-    if overlap:
-        pending = tuple(context.launch_gather_sequence(tensor, dim=1) for tensor in tensors)
-        gathered = tuple(receipt.wait()[0] for receipt in pending)
-    else:
-        gathered = tuple(context.gather_sequence(tensor, dim=1)[0] for tensor in tensors)
-    indexer_bank_count = 1 if index_states else 0
-    if metadata.key_ranges:
-        # Repeated prefixes remain in autograd so their key gradients accumulate
-        # before the existing gather adjoint reduces them to the source shards.
-        gathered = (
-            _pack_key_prefixes(tensor, metadata.key_ranges)
-            for tensor in gathered
-        )
-    else:
-        gathered = (
-            tensor[:, :metadata.kv_prefix_length].contiguous() for tensor in gathered
-        )
-    if indexer_bank_count:
-        index_key, latent_kv, key_rope = gathered
-        ready_index_states = (index_states[0], index_key, index_states[2])
-    else:
-        latent_kv, key_rope = gathered
-        ready_index_states = ()
-    return ready_index_states, (query, latent_kv, query_rope, key_rope)
+from .sequence import (
+    CPSparseAttentionSequenceMetadata, SparseAttentionInputs, SparseAttentionSequenceMetadata,
+    _gather_key_banks, _pack_key_prefixes, build_cp_sequence_metadata,
+)
 
 
 @dataclass
@@ -355,6 +250,9 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             query, _, query_rope, _ = inputs.attention_states
             return replace(inputs, attention_states=(query, main[0], query_rope, main[1]),
                            query_residual=None, position_embeddings=None)
+        return self._exchange_full(inputs)
+
+    def _exchange_full(self, inputs):
         plan = inputs.metadata.batch_plan.for_ratio(1)
         balanced = not inputs.use_dense and plan.worker_route is not None
         replay = self.exclude_indexer_recompute and is_recomputing()
@@ -377,6 +275,10 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             selected = self._owner_topk(index_query, owner_key, weights, inputs.metadata, self.index_topk)
         if balanced and not self.cp_comm_overlap:
             selected = self._finish_worker_topk(pending_topk)
+        return self._finish_full(inputs, owner_key, main, main_pending, selected, pending_topk, balanced)
+
+    def _finish_full(self, inputs, owner_key, main, main_pending, selected, pending_topk, balanced):
+        index_query, _, weights = inputs.index_states
         if index_query is None:
             # Owner learning is independent of TopK. Keep its parameter call
             # inside the same FSDP/checkpoint boundary, after return submission.
@@ -425,6 +327,9 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             device=hidden_states.device, cp_size=self._cp_context.size, cp_rank=self._cp_context.rank,
             actual_seq_len=actual_seq_len, kwargs=kwargs,
         )
+        return self._resolve_plan(metadata, hidden_states, kwargs, use_dense)
+
+    def _resolve_plan(self, metadata, hidden_states, kwargs, use_dense):
         advanced = (self.indexer_load_balance != "none"
                     or self.main_kv_comm != "all_gather" or self.index_k_comm != "all_gather")
         if kwargs.get("dsa_fold_plan") is not None:

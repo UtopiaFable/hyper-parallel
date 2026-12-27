@@ -14,6 +14,8 @@
 # ============================================================================
 """Lifetime of a single group's detached Top-K indices."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Iterator
@@ -24,7 +26,8 @@ import torch
 class TopKCache:
     """Keep one device copy while a group runs and one CPU copy between forward and replay."""
 
-    def __init__(self, tensor: torch.Tensor):
+    def __init__(self, tensor: torch.Tensor) -> None:
+        """Take ownership of one detached selection."""
         self.device = tensor.device
         self.resident = tensor
         self.host = None
