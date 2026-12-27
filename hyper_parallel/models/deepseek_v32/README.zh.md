@@ -40,7 +40,7 @@ models/deepseek_v32/
 - **NPU 模块替换**，由 recipe 的 `plan_overrides` 选用：`*.input_layernorm`、`*.post_attention_layernorm`、
   `model.norm` 换成融合 `RMSNorm`；`*.self_attn` 换成 `DeepseekSparseAttention`，indexer 与稀疏 attention 走
   CANN 融合算子；`*.mlp.experts` 选择[路由专家模块族](../../components/modules/moe/grouped_experts/README.md)。
-- **并行**：FSDP、TP（含 loss parallel）、CP、EP。不支持 PP 和 sequence parallel。
+- **并行**：FSDP、TP（含 loss parallel）、CP、EP。分组对齐的 PP 和 DSA 内部 TP 切序列见 [DSA 训练](../../../docs/guide/dsa_training.zh.md)。
 - **训练行为**：
   - router 用 `e_score_correction_bias` 选专家（sigmoid 分数、分组 top-k），bias 保持初始值；
   - 没有负载均衡 loss；

@@ -41,7 +41,7 @@ models/deepseek_v32/
   `*.post_attention_layernorm` and `model.norm` use the fused `RMSNorm`; `*.self_attn` uses `DeepseekSparseAttention`,
   which runs the indexer and the sparse attention through CANN fused operators; `*.mlp.experts` selects the
   [routed expert family](../../components/modules/moe/grouped_experts/README.md).
-- **Parallelism**: FSDP, TP (with loss parallelism), CP and EP. PP and sequence parallelism are not supported.
+- **Parallelism**: FSDP, TP (with loss parallelism), CP and EP. See [DSA training](../../../docs/guide/dsa_training.zh.md) for group-aligned PP and DSA-specific sequence sharding.
 - **Training behavior**:
   - the router selects experts with `e_score_correction_bias` (sigmoid scores, group-limited top-k), and the bias keeps
     its initial value;

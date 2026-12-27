@@ -189,7 +189,7 @@ attentions = [
 ```
 
 启用共享时，attention 接收 `index_state` 并返回 `(output, None, index_state)`。普通组件构建
-保持 `(output, None)`。当前交付 DSA 组件接口，GLM-5.2 的模型接入将在后续适配中使用该接口。
+保持 `(output, None)`。V3.2 构建器会在注意力替换完成后接入解码层，参见 [DSA 训练指南](../../../../../docs/guide/dsa_training.zh.md)。
 
 ### KL 监督与 dense warm-up
 
@@ -210,6 +210,6 @@ Indexer 投影。仅当本层有效 KL 系数非零时，dense 路径才准备 F
   forward 的状态作为显式参数交给重计算。
 - 共享配置决定参数树。加载全 Full 的 HF 权重时，Shared 层原有的 `indexer.*` 权重不再有目标参数。
   Shared 布局保存的 checkpoint 缺少相应权重，恢复训练须保持相同的角色配置。
-- 主干共享支持训练时的 Local 和 CP 路径。Top-K offload 和推理 KV cache 属于独立的执行场景。
+- 主干共享支持训练时的 Local 和 CP 路径。训练可通过 `dsa_index_share_topk_offload` 卸载 Top-K，不支持推理 KV cache。
 - [单元测试](../../../../../tests/ut/components/modules/test_dsa_indexer_share.py)覆盖默认兼容性、Top-K 复用、
   参数归属、loss 系数、forward 状态隔离、重计算前向和梯度，以及模拟 CP gather。真实多卡 CP 数值与吞吐需在目标环境验证。
