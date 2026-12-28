@@ -61,8 +61,9 @@ class NpuFlashAttentionVarLenV4DistributedOp(FlashAttentionScoreDistributedOp):
 
     def get_expand_impl(self, func: Callable, infer_result: tuple, cache_values: list) -> Callable:
         """Translate canonical local calls back to V4 and preserve all window inputs."""
-        def _four_output_kernel(query, key, value, _shift, _drop, _padding, mask, _prefix,
-                                qlen, kvlen, heads, _keep, scale, pre, next_, precise, _layout, mode):
+        def _four_output_kernel(query, key, value, shift, drop, padding, mask, prefix,
+                                qlen, kvlen, heads, keep, scale, pre, next_, precise, layout, mode):
+            del shift, drop, padding, prefix, keep, layout
             softmax_max, softmax_sum, attention = func(
                 query, key, value, mask, qlen, kvlen, scale, heads, mode, pre, next_, precise, True)
             # The reserved slot is removed before DTensor wrapping; no device allocation is needed.

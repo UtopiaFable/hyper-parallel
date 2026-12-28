@@ -109,6 +109,37 @@ class TestContextParallel(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "load_balance=True"):
             ContextParallel(load_balance=True)
 
+    def test_colossal_window_keeps_local_query_and_clips_document_ends(self):
+        """The first live document crosses a CP boundary and another starts inside the shard."""
+        mesh = _FakeMesh(2)
+        mesh.get_local_rank = MagicMock(return_value=1)
+        style = ContextParallel(seq_dim=0, head_dim=1, ulysses_degree=1, tnd_window_left=3)
+        module = nn.Module()
+        local = torch.arange(8).reshape(4, 2)
+        full = torch.cat((local + 10, local))
+        module.forward = MagicMock(return_value=local)
+        ends = torch.tensor([2, 6, 8, 8], dtype=torch.int32)
+        with patch.object(cp_module, "_gather_seq") as gather:
+            gather.return_value.to_local.return_value = full
+            style.apply(module, mesh)
+            output = module(local, local, local, actual_seq_qlen=ends, actual_seq_kvlen=ends)
+        self.assertEqual(gather.call_count, 2)
+        args, kwargs = module.forward.call_args
+        self.assertIs(args[0], local)
+        torch.testing.assert_close(args[1], full[1:])
+        torch.testing.assert_close(args[2], full[1:])
+        self.assertEqual(kwargs["actual_seq_qlen"].tolist(), [0, 2, 4, 4])
+        self.assertEqual(kwargs["actual_seq_kvlen"].tolist(), [1, 5, 7, 7])
+        self.assertEqual(ends.tolist(), [2, 6, 8, 8])
+        torch.testing.assert_close(output, local)
+
+    def test_window_requires_unfolded_tnd_colossal(self):
+        """Reject modes that do not have a contiguous TND shard per rank."""
+        for options in ({"ulysses_degree": 2}, {"seq_dim": 1}, {"load_balance": True}):
+            config = {"seq_dim": 0, "ulysses_degree": 1, **options}
+            with self.assertRaisesRegex(ValueError, "tnd_window_left"):
+                ContextParallel(tnd_window_left=3, **config)
+
     def test_apply_rejects_non_divisible_ulysses_degree(self):
         """Hybrid degree must divide the CP mesh size."""
         style = ContextParallel(ulysses_degree=3)

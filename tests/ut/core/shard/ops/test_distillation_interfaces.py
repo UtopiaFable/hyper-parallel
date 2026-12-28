@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Layout and argument contracts for distillation operator registrations."""
+from typing import Iterator
 from unittest.mock import Mock, patch
 
 import pytest
@@ -29,7 +30,7 @@ from hyper_parallel.core.shard.ops.parallel_ops_register import get_distributed_
 
 
 @pytest.fixture(name="layouts")
-def layout_factory():
+def layout_factory() -> Iterator[Layout]:
     """Construct topology-only layouts without creating communication groups."""
     with patch("hyper_parallel.core.dtensor.device_mesh.platform") as mock_platform:
         mock_platform.get_rank.return_value = 0
@@ -90,7 +91,7 @@ def test_loss_argument_slots(layouts):
         args, kwargs, cache = op.preprocess((tensor, tensor), {"reduction": 2, "log_target": True})
         assert len(args) == expected_args
         assert args[2] == 2
-        assert kwargs == {}
+        assert not kwargs
         assert cache[-1] == 2
         if name == "KLDiv":
             assert args[3] is True
@@ -103,7 +104,7 @@ def test_log_softmax_dtype_axis_and_errors(layouts):
     tensor = Mock(layout=layout)
     args, kwargs, cache = op.preprocess((tensor, -1, "float32"), {})
     assert args[1:] == (-1, "float32")
-    assert kwargs == {}
+    assert not kwargs
     assert op.infer_layout(cache)[0][0] == layout
     assert op.get_expand_impl(None, None, cache) is None
     for axis in (2, -3, None, True):
@@ -124,7 +125,7 @@ def test_varlen_v4_preserves_window_and_three_outputs(layouts):
         "actual_seq_qlen": (7, 20), "actual_seq_kvlen": (7, 20),
         "head_num": 4, "sparse_mode": 4, "pre_tokens": 3, "next_tokens": 0,
     })
-    assert kwargs == {}
+    assert not kwargs
     assert args[8:10] == ((7, 20), (7, 20))
     assert args[13:15] == (3, 0)
     result = op.infer_layout(cache)

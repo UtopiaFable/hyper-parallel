@@ -28,6 +28,7 @@ from tests.common.mark_utils import arg_mark
 
 
 def _inputs(total_tokens=51):
+    """Generate reproducible TND inputs with different Q and V head widths."""
     rng = np.random.default_rng(772)
     return tuple(ms.Tensor((rng.normal(size=shape) * scale).astype(np.float16))
                  for shape, scale in (((total_tokens, 4, 32), .2), ((total_tokens, 4, 32), .2),
@@ -35,6 +36,7 @@ def _inputs(total_tokens=51):
 
 
 def _reference(query, key, value, ends, left, right):
+    """Compute each document independently with an explicit window mask."""
     outputs = []
     start = 0
     for end in ends:
@@ -52,6 +54,7 @@ def _reference(query, key, value, ends, left, right):
 
 
 def _attention(query, key, value, ends, left, right, backend):
+    """Call the selected attention kernel with the same packed-document mask."""
     mask = ms.Tensor(np.triu(np.ones((2048, 2048), np.uint8), k=1))
     if backend == "v4":
         return npu_flash_attention_varlen_v4(
@@ -74,15 +77,22 @@ def test_tnd_document_window_forward_backward(backend, dtype, ends, left, right)
     ms.set_context(mode=ms.PYNATIVE_MODE)
     query, key, value = tuple(tensor.astype(dtype) for tensor in _inputs(ends[-1]))
     sensitivity = ms.Tensor(np.random.default_rng(91).normal(size=(ends[-1], 4, 16)).astype(np.float32))
-    actual_fn = lambda q, k, v: _attention(q, k, v, ends, left, right, backend)
-    reference_fn = lambda q, k, v: _reference(q, k, v, ends, left, right)
-    actual = actual_fn(query, key, value).astype(ms.float32).asnumpy()
-    expected = reference_fn(query, key, value).asnumpy()
+
+    def _actual_fn(q, k, v):
+        """Run the selected kernel."""
+        return _attention(q, k, v, ends, left, right, backend)
+
+    def _reference_fn(q, k, v):
+        """Run the explicit window reference."""
+        return _reference(q, k, v, ends, left, right)
+
+    actual = _actual_fn(query, key, value).astype(ms.float32).asnumpy()
+    expected = _reference_fn(query, key, value).asnumpy()
     atol = 2e-2 if dtype == ms.bfloat16 else 2e-3
     np.testing.assert_allclose(actual, expected, atol=atol, rtol=3e-3)
-    actual_grads = ms.grad(lambda q, k, v: (actual_fn(q, k, v).astype(ms.float32) * sensitivity).sum(),
+    actual_grads = ms.grad(lambda q, k, v: (_actual_fn(q, k, v).astype(ms.float32) * sensitivity).sum(),
                            grad_position=(0, 1, 2))(query, key, value)
-    reference_grads = ms.grad(lambda q, k, v: (reference_fn(q, k, v) * sensitivity).sum(),
+    reference_grads = ms.grad(lambda q, k, v: (_reference_fn(q, k, v) * sensitivity).sum(),
                               grad_position=(0, 1, 2))(query, key, value)
     for actual_grad, expected_grad in zip(actual_grads, reference_grads):
         grad_atol = 4e-2 if dtype == ms.bfloat16 else 4e-3
@@ -91,5 +101,5 @@ def test_tnd_document_window_forward_backward(backend, dtype, ends, left, right)
     # Altering another document must never affect the first document, even for a huge window.
     first_end = ends[0]
     changed_value = mint.cat((value[:first_end], value[first_end:] + 50), dim=0)
-    unchanged = actual_fn(query, key, changed_value).astype(ms.float32).asnumpy()[:first_end]
+    unchanged = _actual_fn(query, key, changed_value).astype(ms.float32).asnumpy()[:first_end]
     np.testing.assert_array_equal(unchanged, actual[:first_end])
