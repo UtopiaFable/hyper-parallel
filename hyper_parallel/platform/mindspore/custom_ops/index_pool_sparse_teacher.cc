@@ -42,6 +42,7 @@ ms::Tensor npu_index_pool_sparse_teacher(
     return output;
 }
 
+// cppcheck-suppress syntaxError
 MS_CUSTOM_OPS_EXTENSION_MODULE(m) {
     m.def("npu_index_pool_sparse_teacher", PYBOOST_CALLER(1, custom::npu_index_pool_sparse_teacher));
 }

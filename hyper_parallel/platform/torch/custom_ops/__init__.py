@@ -94,9 +94,14 @@ class TorchCustomOps:
         )
 
     @staticmethod
-    def npu_index_pool_dense_kl_loss_grad(*args: Any, **kwargs: Any) -> Any:
+    def npu_index_pool_dense_kl_teacher_block(*args: Any, **kwargs: Any) -> Any:
         """Report that the pooled Dense KL binding requires MindSpore."""
-        raise NotImplementedError("npu_index_pool_dense_kl_loss_grad requires the MindSpore backend.")
+        raise NotImplementedError("npu_index_pool_dense_kl_teacher_block requires the MindSpore backend.")
+
+    @staticmethod
+    def npu_index_pool_sparse_teacher(*args: Any, **kwargs: Any) -> Any:
+        """Report that the sparse Teacher requires MindSpore."""
+        raise NotImplementedError("npu_index_pool_sparse_teacher requires the MindSpore backend.")
 
     @staticmethod
     def npu_pool_key_indexer(*args: Any, **kwargs: Any) -> Any:

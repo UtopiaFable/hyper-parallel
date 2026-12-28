@@ -30,7 +30,8 @@ Usage::
 
 When inputs are ``DTensor`` objects, the call is automatically routed
 through the registered ``DistributedOp`` for layout inference and
-re-distribution where supported. Chunk KDA explicit stage primitives are
+re-distribution where supported. IndexPool bindings consume local tensors after
+DSAIndexPoolContextParallel has prepared the per-rank key prefixes. Chunk KDA explicit stage primitives are
 local-Tensor-only: they provide neither distributed dispatch nor implicit
 automatic differentiation. The caller owns CP communication and gradients.
 """
@@ -41,7 +42,8 @@ __all__ = [
     "npu_flash_attention_varlen_v4",
     "npu_lightning_indexer",
     "npu_pool_key_indexer",
-    "npu_index_pool_dense_kl_loss_grad",
+    "npu_index_pool_dense_kl_teacher_block",
+    "npu_index_pool_sparse_teacher",
     "npu_lightning_indexer_enhance",
     "npu_mhc_post",
     "npu_mhc_pre_clamp_sinkhorn",
@@ -64,16 +66,14 @@ __all__ = [
     "npu_chunk_kda_merge_fwd_bwd",
 ]
 
-# This flag describes the Python binding without loading the native extension.
-POOL_KEY_INDEXER_BYPASSES_EXECUTOR_CACHE = True
-
 from hyper_parallel.custom_ops.experimental.experimental_ops import (
     npu_dense_lightning_indexer_grad_kl_loss,
     npu_dense_lightning_indexer_softmax_lse,
     npu_flash_attention_varlen_v4,
     npu_lightning_indexer,
     npu_pool_key_indexer,
-    npu_index_pool_dense_kl_loss_grad,
+    npu_index_pool_dense_kl_teacher_block,
+    npu_index_pool_sparse_teacher,
     npu_lightning_indexer_enhance,
     npu_mhc_post,
     npu_mhc_pre_clamp_sinkhorn,
@@ -95,3 +95,6 @@ from hyper_parallel.custom_ops.experimental.experimental_ops import (
     npu_chunk_kda_bwd_finalize,
     npu_chunk_kda_merge_fwd_bwd,
 )
+
+# This flag describes the Python binding without loading the native extension.
+POOL_KEY_INDEXER_BYPASSES_EXECUTOR_CACHE = True

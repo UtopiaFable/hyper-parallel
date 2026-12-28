@@ -88,6 +88,7 @@ ms::Tensor npu_pool_key_indexer(const ms::Tensor &query, const ms::Tensor &key, 
     return indices;
 }
 
+// cppcheck-suppress syntaxError
 MS_CUSTOM_OPS_EXTENSION_MODULE(m) {
     m.def("npu_pool_key_indexer", PYBOOST_CALLER(1, custom::npu_pool_key_indexer));
     m.def("npu_pool_key_indexer_uncached", PYBOOST_CALLER(1, custom::npu_pool_key_indexer));
