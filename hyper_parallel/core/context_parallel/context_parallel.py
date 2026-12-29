@@ -468,8 +468,8 @@ class ContextParallel(ParallelStyle):
                          keep CP DTensor outputs, or drop the CP axis from
                          composed CP+TP outputs and keep the non-CP layout.
         tnd_window_left: Number of preceding tokens in causal TND self-attention.
-                         Pure Colossal CP keeps Q local and trims gathered K/V to
-                         the local Q interval and its left window. The module must
+                         Colossal and Hybrid CP trim gathered K/V to the local Q
+                         interval and its left window. The module must
                          take global cumulative ends as actual_seq_qlen and
                          actual_seq_kvlen keyword arguments.
         load_balance:    Enable Head-Tail Q-exchange load balancing.
@@ -507,8 +507,8 @@ class ContextParallel(ParallelStyle):
         if tnd_window_left is not None:
             if isinstance(tnd_window_left, bool) or not isinstance(tnd_window_left, int) or tnd_window_left < 0:
                 raise ValueError("tnd_window_left must be a nonnegative integer.")
-            if ulysses_degree != 1 or seq_dim != 0 or load_balance:
-                raise ValueError("tnd_window_left requires TND Colossal CP without load balancing.")
+            if seq_dim != 0 or load_balance:
+                raise ValueError("tnd_window_left requires TND without load balancing.")
         if load_balance and ulysses_degree != 1:
             raise ValueError(
                 "load_balance=True requires ulysses_degree=1 (Pure Colossal AI mode)."
@@ -628,16 +628,16 @@ class ContextParallel(ParallelStyle):
             if name in new_kwargs and _is_tensor_or_dtensor(new_kwargs[name]):
                 new_kwargs[name] = self._colossal_input(new_kwargs[name], co_submesh, position == 0)
         if self.tnd_window_left is not None:
-            self._slice_tnd_window(new_args, new_kwargs, co_submesh)
+            self._slice_tnd_window(new_args, new_kwargs, co_submesh.get_local_rank())
         return tuple(new_args), new_kwargs
 
-    def _slice_tnd_window(self, args: list, kwargs: dict, mesh: DeviceMesh) -> None:
+    def _slice_tnd_window(self, args: list, kwargs: dict, sequence_rank: int) -> None:
         """Right-align each packed document's local Q with the corresponding KV prefix."""
         q_idx, k_idx, v_idx = self.qkv_indices
         named = self.qkv_kwarg_names
         query = args[q_idx] if q_idx < len(args) else kwargs[named[0]]
         rows = query.shape[0]
-        start = mesh.get_local_rank() * rows
+        start = sequence_rank * rows
         end = start + rows
         kv_start = max(0, start - self.tnd_window_left)
         kv_rows = end - kv_start
@@ -780,6 +780,16 @@ class ContextParallel(ParallelStyle):
                 )
                 new_kwargs[name] = new_kwargs[name].redistribute(out_mesh, out_placements)
 
+        if self.tnd_window_left is not None:
+            # ATA has assembled the sequence within each head group. Use the
+            # outer sequence coordinate and keep the differentiable KV gather.
+            for idx in self.qkv_indices:
+                if idx < len(new_args) and isinstance(new_args[idx], DTensor):
+                    new_args[idx] = new_args[idx].to_local()
+            for name in self.qkv_kwarg_names:
+                if isinstance(new_kwargs.get(name), DTensor):
+                    new_kwargs[name] = new_kwargs[name].to_local()
+            self._slice_tnd_window(new_args, new_kwargs, hybrid_cp_mesh.get_local_rank(0))
         return tuple(new_args), new_kwargs
 
     @staticmethod

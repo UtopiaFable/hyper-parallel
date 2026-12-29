@@ -43,6 +43,16 @@ class NpuFlashAttentionVarLenV4DistributedOp(FlashAttentionScoreDistributedOp):
         canonical = (query, key, value, None, None, None, mask, None,
                      qlen, kvlen, heads, 1.0, scale, pre, next_, precise, "TND", mode)
         local_args, local_kwargs, cache_values = super().preprocess(canonical, {})
+        query_layout, key_layout = cache_values[:2]
+        if query_layout is not None and key_layout is not None:
+            # The local kernel groups consecutive Q heads by the local KV count.
+            # Only a single shared KV head can be replicated across Q shards.
+            query_axis = query_layout.tensor_map[1]
+            key_axis = key_layout.tensor_map[1]
+            if query_axis != key_axis and not (key_axis == -1 and key.shape[1] == 1):
+                raise ValueError(
+                    f"For {self.op_name}, Q and KV require matching head sharding unless a single KV head "
+                    f"is replicated, but got Q head map {query_axis} and KV head map {key_axis}.")
         return local_args, local_kwargs, cache_values + [tnd]
 
     def infer_layout(self, cache_values: list) -> Tuple[tuple, None]:

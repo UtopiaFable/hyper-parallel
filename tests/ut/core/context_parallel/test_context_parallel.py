@@ -133,9 +133,33 @@ class TestContextParallel(unittest.TestCase):
         self.assertEqual(ends.tolist(), [2, 6, 8, 8])
         torch.testing.assert_close(output, local)
 
-    def test_window_requires_unfolded_tnd_colossal(self):
+    def test_hybrid_window_uses_outer_sequence_rank(self) -> None:
+        """The two head ranks in the second sequence group share the same document offsets."""
+        style = ContextParallel(seq_dim=0, head_dim=1, ulysses_degree=2, tnd_window_left=3)
+        mesh = _FakeMesh(4, ndim=2, mesh_dim_names=("co", "ds"))
+        mesh.get_local_rank = MagicMock(return_value=1)
+        query = torch.arange(8).reshape(4, 2)
+        full = torch.cat((query + 10, query))
+        ends = torch.tensor([2, 6, 8, 8], dtype=torch.int32)
+        inputs = [MagicMock(spec=DTensor) for _ in range(3)]
+        for item, tensor in zip(inputs, (query, full, full)):
+            item.to_local.return_value = tensor
+            item.redistribute.return_value = item
+        with patch.object(style, "_record_q_output_tp_layout"), \
+                patch.object(style, "_needs_hybrid_ata", return_value=False), \
+                patch.object(style, "_hybrid_kv_gather_placements", return_value=(mesh, ())):
+            args, kwargs = style._pre_hook_hybrid(  # pylint: disable=protected-access
+                None, inputs, {"actual_seq_qlen": ends, "actual_seq_kvlen": ends}, mesh, _FakeMesh(2), 2)
+        mesh.get_local_rank.assert_called_once_with(0)
+        self.assertIs(args[0], query)
+        torch.testing.assert_close(args[1], full[1:])
+        torch.testing.assert_close(args[2], full[1:])
+        self.assertEqual(kwargs["actual_seq_qlen"].tolist(), [0, 2, 4, 4])
+        self.assertEqual(kwargs["actual_seq_kvlen"].tolist(), [1, 5, 7, 7])
+
+    def test_window_requires_unfolded_tnd(self) -> None:
         """Reject modes that do not have a contiguous TND shard per rank."""
-        for options in ({"ulysses_degree": 2}, {"seq_dim": 1}, {"load_balance": True}):
+        for options in ({"seq_dim": 1}, {"load_balance": True}):
             config = {"seq_dim": 0, "ulysses_degree": 1, **options}
             with self.assertRaisesRegex(ValueError, "tnd_window_left"):
                 ContextParallel(tnd_window_left=3, **config)

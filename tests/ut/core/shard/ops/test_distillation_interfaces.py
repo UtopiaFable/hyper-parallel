@@ -116,6 +116,24 @@ def test_log_softmax_dtype_axis_and_errors(layouts):
     assert callable(op.get_expand_impl(None, result, [sharded, -1]))
 
 
+@pytest.mark.parametrize("kv_heads, axis, valid", [
+    (2, "None", False), (2, "data", False), (2, "model", True), (1, "None", True),
+])
+def test_varlen_v4_gqa_head_placement(layouts, kv_heads, axis, valid):
+    """Each local Q group must address the same KV head as in the global tensor."""
+    query_layout = layouts("None", "model", "None")
+    kv_layout = layouts("None", axis, "None")
+    query = Mock(_layout=query_layout, layout=query_layout, shape=(20, 8, 32))
+    kv = Mock(_layout=kv_layout, layout=kv_layout, shape=(20, kv_heads, 32))
+    op = NpuFlashAttentionVarLenV4DistributedOp("npu_flash_attention_varlen_v4")
+    if not valid:
+        with pytest.raises(ValueError, match="head sharding"):
+            op.preprocess((query, kv, kv), {"head_num": 8})
+        return
+    _, _, cache = op.preprocess((query, kv, kv), {"head_num": 8})
+    assert len(op.infer_layout(cache)[0]) == 3
+
+
 def test_varlen_v4_preserves_window_and_three_outputs(layouts):
     """Head sharding adjusts head_num without dropping window or document lengths."""
     layout = layouts("None", "model", "None")
